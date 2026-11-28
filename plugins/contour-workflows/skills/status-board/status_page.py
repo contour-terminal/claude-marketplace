@@ -26,14 +26,16 @@ sessions in different worktrees run the skill in parallel without writing over e
 --remember-url
               Remembers URL as the working tree's page, in <git dir>/status-board.url.
 
-A progress bar is drawn for every row of every Markdown table that has an N/M column and a state
-column — one headed State or Status, or one made of recognised state words. The headline sums them.
-Where a table has several N/M columns, the one headed like "Tasks done" is the count.
+A card is drawn for every row of every Markdown table that has an N/M column and a state column —
+one headed State or Status, or one made of recognised state words — in the table's place. The
+headline sums them. Where a table has several N/M columns, the one headed like "Tasks done" is the
+count. Every card is folded; unfolded, it shows the row's other columns and, when the board has a
+"## Tasks" section with a "### <row>" entry for it, its description and task list.
 
 Every render first rebuilds the "## Time spent" section of the source from the time log, in place,
 and writes the source back when that changed it: the section's own lines and nothing else. A board
 without the section gains it after the plan's. Its tables are never read as progress, and the
-section stays off the page: the page draws the log as a timeline figure under the progress bars,
+section stays off the page: the page draws the log as a timeline figure under the progress cards,
 one block per lane on a shared clock, with each task's bar split by what its time went on.
 
 Needs Python 3.9+ and the `markdown` package; nothing else outside the standard library.
@@ -63,9 +65,9 @@ MARKDOWN_MISSING = "status_page.py needs the markdown package: pip install markd
 
 MARKDOWN_EXTENSIONS = ["tables", "sane_lists", "fenced_code"]
 
-# The words a state cell may start with, by the class that colours it and feeds the headline. The
-# cell keeps its own wording; only the leading word becomes a chip. Tried longest first, so
-# "in progress" is never read as something shorter.
+# The words a state cell or a task may start with, by the class that colours it and feeds the
+# headline. The leading word becomes the card's or the task's badge, in its own wording. Tried
+# longest first, so "in progress" is never read as something shorter.
 STATE_WORDS = {
     "done": ("landed", "merged", "done", "complete", "completed", "finished", "shipped"),
     "running": ("running", "in progress", "in review", "review", "active", "wip"),
@@ -75,10 +77,8 @@ STATE_WORDS = {
 PHRASES = sorted(((p, cls) for cls, ps in STATE_WORDS.items() for p in ps), key=lambda x: -len(x[0]))
 CHECK_MARK = "✅"
 
-# A board with more tasks per row than this draws a continuous bar instead of numbered rungs;
-# above DENSE the rungs drop their numbers, which no longer fit at phone width.
+# A row of more tasks than this draws a continuous bar on its card instead of a rung per task.
 MAX_RUNGS = 20
-DENSE = 12
 
 NM = re.compile(r"^(\d+)\s*/\s*(\d+)(?![\d/])")
 COUNT_HEADER = re.compile(r"(.+?)\s+(done|complete|completed|finished)$", re.I)
@@ -144,8 +144,8 @@ body {
   font-size: 16px;
   line-height: 1.6;
   margin: 0;
-  padding-inline: 16px;
-  padding-block: 20px 48px;
+  padding-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));
+  padding-block: max(20px, env(safe-area-inset-top, 0px)) max(48px, env(safe-area-inset-bottom, 0px));
 }
 .page { max-width: 44rem; margin-inline: auto; display: grid; gap: 28px; }
 
@@ -168,22 +168,88 @@ h1 { font-size: 1.75rem; line-height: 1.2; margin: 0; font-weight: 700; text-wra
 .ladder-caption { margin: 0; font-size: 0.9rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .ladder-caption strong { color: var(--ink); }
 .ladder-group { margin: 8px 0 0; font-size: 0.72rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
-ol.ladder { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
-.lane { display: grid; gap: 4px; }
 .lane-name { margin: 0; font-size: 0.85rem; font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
 .lane-count { color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 400; white-space: nowrap; }
-.rung {
-  height: 34px; border-radius: 4px; display: flex; align-items: flex-end; justify-content: center;
-  padding-bottom: 3px; font-size: 0.68rem; font-weight: 600; font-variant-numeric: tabular-nums;
+
+/* A card per lane or phase: its name, count, state and meter, with its tasks folded beneath. */
+.phases { display: grid; gap: 10px; min-width: 0; }
+.phase { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; min-width: 0; }
+.phase.running { border-color: color-mix(in srgb, var(--running) 45%, var(--rule)); }
+.phase.blocked { border-color: color-mix(in srgb, var(--blocked) 55%, var(--rule)); }
+.phase > summary, .phead {
+  list-style: none; padding: 12px 14px; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px; align-items: baseline;
 }
-.dense .rung-n { display: none; }
-.rung.done { background: var(--done); color: var(--bg); }
-.rung.running { background: var(--running); color: var(--bg); }
-.rung.blocked { background: var(--blocked); color: var(--bg); }
-.rung.todo { background: var(--todo-bg); color: var(--todo); box-shadow: inset 0 0 0 1px var(--rule); }
-.bar { height: 14px; border-radius: 4px; background: var(--todo-bg); box-shadow: inset 0 0 0 1px var(--rule); overflow: hidden; }
-.bar.blocked { box-shadow: inset 0 0 0 2px var(--blocked); }
+.phase > summary { cursor: pointer; border-radius: 10px; }
+.phase > summary::-webkit-details-marker { display: none; }
+.phase > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.pid { font-family: var(--font-mono); font-size: 0.92em; font-weight: 600; color: var(--accent); margin-right: 0.3em; }
+.pname { font-weight: 700; font-size: 1rem; line-height: 1.35; min-width: 0; overflow-wrap: anywhere; }
+.phase > summary .pname::before, .timeline > summary .headline::before {
+  content: ""; display: inline-block; width: 0.42em; height: 0.42em; margin: 0 0.55em 0.12em 0.1em;
+  border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg);
+  transition: transform 0.15s;
+}
+.phase[open] > summary .pname::before, .timeline[open] > summary .headline::before { transform: rotate(45deg); }
+.timeline > summary { list-style: none; cursor: pointer; border-radius: 6px; }
+.timeline > summary::-webkit-details-marker { display: none; }
+.timeline > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.count { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 0.85rem; white-space: nowrap; }
+.pstate, .pdesc { grid-column: 1 / -1; min-width: 0; }
+.premark { font-size: 0.85rem; color: var(--muted); }
+.phase.blocked .premark { color: var(--blocked); }
+.pdesc { color: var(--muted); font-size: 0.9rem; line-height: 1.45; text-wrap: pretty; }
+.badge {
+  display: inline-block; white-space: nowrap; font-size: 0.68rem; font-weight: 600; line-height: 1.5;
+  letter-spacing: 0.05em; text-transform: uppercase; padding: 0 0.45rem; border-radius: 999px;
+  border: 1px solid currentColor; vertical-align: 0.08em;
+}
+.badge.done { color: var(--done); }
+.badge.running { color: var(--running); }
+.badge.blocked { color: var(--blocked); }
+.badge.queued { color: var(--todo); }
+.meter, .bar { grid-column: 1 / -1; margin-top: 6px; }
+.meter { display: grid; gap: 2px; }
+.rung { height: 4px; border-radius: 2px; }
+.rung.done { background: var(--done); }
+.rung.running { background: var(--running); }
+.rung.blocked { background: var(--blocked); }
+.rung.todo { background: var(--todo-bg); box-shadow: inset 0 0 0 1px var(--rule); }
+.bar { display: block; height: 4px; border-radius: 2px; background: var(--todo-bg); box-shadow: inset 0 0 0 1px var(--rule); overflow: hidden; }
+.bar.blocked { box-shadow: inset 0 0 0 1px var(--blocked); }
 .bar-fill { display: block; height: 100%; background: var(--done); }
+.phase.list .pname { font-size: 0.95rem; }
+.pbody { padding: 4px 14px 12px; border-top: 1px solid var(--rule); min-width: 0; }
+.meta { margin: 8px 0 0; font-size: 0.85rem; color: var(--muted); max-width: 65ch; overflow-wrap: anywhere; }
+.meta b { font-weight: 600; color: var(--ink); }
+ol.tasks { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 2px; }
+ol.tasks li {
+  display: grid; grid-template-columns: 6rem minmax(0, 1fr); gap: 0.75rem; padding: 6px 4px;
+  border-radius: 6px; align-items: baseline;
+}
+ol.undated li { grid-template-columns: 1rem minmax(0, 1fr); }
+ol.tasks li:target { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.tn { font-family: var(--font-mono); font-size: 0.8rem; font-variant-numeric: tabular-nums; min-width: 0; overflow-wrap: anywhere; }
+.mark { display: inline-block; width: 1.1em; color: var(--todo); font-family: var(--font-body); }
+li.done .mark { color: var(--done); }
+li.running .mark { color: var(--running); }
+li.blocked .mark { color: var(--blocked); }
+ol.tasks li.running { background: var(--running-bg); }
+ol.tasks li.blocked { background: var(--blocked-bg); }
+.earlier > summary {
+  cursor: pointer; margin-top: 8px; padding: 6px 4px; font-size: 0.85rem; color: var(--muted);
+  border-radius: 6px;
+}
+.earlier > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.earlier[open] .show, .earlier:not([open]) .hide { display: none; }
+.earlier > ol.tasks { margin-top: 2px; }
+.tt { min-width: 0; overflow-wrap: anywhere; font-size: 0.92rem; line-height: 1.45; }
+.tnote { display: block; margin-top: 2px; font-size: 0.82rem; color: var(--muted); }
+li.running .tnote { color: var(--running); }
+li.blocked .tnote { color: var(--blocked); }
+@media (prefers-reduced-motion: reduce) {
+  .phase > summary .pname::before, .timeline > summary .headline::before { transition: none; }
+}
 .ladder-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0; list-style: none; font-size: 0.8rem; color: var(--muted); }
 .ladder-legend li { display: flex; align-items: center; gap: 6px; }
 .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
@@ -193,7 +259,8 @@ ol.ladder { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
 .swatch.todo { background: var(--todo-bg); box-shadow: inset 0 0 0 1px var(--rule); }
 .note { margin: 0; font-size: 0.9rem; color: var(--muted); }
 
-.timeline { display: grid; gap: 8px; }
+.timeline { display: block; }
+.timeline[open] { display: grid; gap: 8px; }
 .tl-plot { position: relative; display: grid; gap: 6px; }
 .tl-grid { position: absolute; inset-block: 0; width: 1px; background: var(--rule); }
 .tl-grid.now { background: var(--ink); }
@@ -262,14 +329,6 @@ tr:last-child td { border-bottom: 0; }
 th { font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
 td { font-variant-numeric: tabular-nums; }
 td:last-child { min-width: 12rem; }
-.chip {
-  display: inline-block; white-space: nowrap; font-size: 0.75rem; font-weight: 600;
-  padding: 2px 8px; border-radius: 999px;
-}
-.chip.done { background: var(--done-bg); color: var(--done); }
-.chip.running { background: var(--running-bg); color: var(--running); }
-.chip.blocked { background: var(--blocked-bg); color: var(--blocked); }
-.chip.queued { background: var(--todo-bg); color: var(--todo); }
 
 footer { font-size: 0.8rem; color: var(--muted); border-top: 1px solid var(--rule); padding-top: 14px; }
 """
@@ -281,6 +340,27 @@ FONT_LINKS = """\
 
 
 @dataclass
+class TaskItem:
+    """One task of a lane or phase, from its list under "## Tasks"."""
+    id: str
+    state: str  # done | running | blocked | queued
+    label: str  # the state word as written: "landed", "in review"
+    title: str  # Markdown
+    note: str = ""  # Markdown: what it does, or where it is now
+    line: int = 0  # 1-based, in the file
+
+
+@dataclass
+class Detail:
+    """A lane's or phase's entry under "## Tasks": its "### <row>" heading, the one-line
+    description under it, and its tasks."""
+    heading: str
+    line: int
+    description: str = ""
+    tasks: list[TaskItem] = field(default_factory=list)
+
+
+@dataclass
 class Row:
     name: str
     done: int
@@ -288,6 +368,11 @@ class Row:
     state: str  # done | running | blocked | queued | other
     finished_as: str  # the word a finished row used, to choose "landed" or "done" in the headline
     group: str  # the heading the row's table sits under
+    label: str = ""  # the state cell's leading state word, or the cell itself when unknown
+    extras: list[tuple[str, str]] = field(default_factory=list)  # the other columns: (header, cell)
+    detail: Detail | None = None
+    markup: str = ""  # the name cell as written, Markdown
+    remark: str = ""  # Markdown: what the state cell says after its state word
 
 
 @dataclass
@@ -355,18 +440,6 @@ def state_of(cell: str) -> tuple[str, str] | None:
     return None
 
 
-def chip(cell: str, cls: str, phrase: str) -> str:
-    """The state cell with its leading state word turned into a coloured chip."""
-    if not phrase:
-        return f'<span class="chip {cls}">queued</span>'
-    # A linked state word keeps its link, with the chip as the link text: [done](#pr-12).
-    m = re.match(r"\s*(\[)?(\*\*|__|\*|_|`)?(" + re.escape(phrase) + r")(?:\2)?", cell, re.I)
-    if m is None:
-        return f'<span class="chip {cls}">{cls}</span> {cell}'
-    label = "done" if phrase == CHECK_MARK else m.group(3)
-    return f'{m.group(1) or ""}<span class="chip {cls}">{html.escape(label)}</span>{cell[m.end():]}'
-
-
 def plural(noun: str) -> str:
     words = noun.lower().split()
     if not words:
@@ -415,7 +488,7 @@ def separate_blocks(lines: list[str]) -> list[str]:
 
     GitHub and most editors let either interrupt a paragraph; Python-Markdown does not. It runs
     "**Decisions:**" and the items under it into one paragraph of dashes, and a table under a
-    line of text into raw pipes, with no bars drawn from it.
+    line of text into raw pipes, with no cards drawn from it.
     """
     out: list[str] = []
     inside = fenced(lines)
@@ -552,6 +625,106 @@ def progress_columns(table: Table) -> tuple[int | None, int, int, bool] | None:
         return None
     name = next((c for c in range(width) if c not in (count, state)), None)
     return name, count, state, guessed
+
+
+# --- The task detail -------------------------------------------------------------------------
+
+# An optional "## Tasks" section gives each progress row its card's text: a "### <row name>"
+# heading, a one-line description under it, and a list of its tasks, each
+# "- <id> <state>: <title>" with an optional note nested four spaces under it. The page draws it
+# on the row's card and leaves the section out of the body. A board without it draws the cards
+# with no task list.
+TASKS_HEADING = re.compile(r"^##\s+Tasks\s*$", re.I)
+TASK_HEADING = re.compile(r"^###\s+(.*?)\s*#*\s*$")
+BULLET = re.compile(r"^( {0,3})[-*+]\s+(.*)$")
+NESTED_BULLET = re.compile(r"^\s+[-*+]\s+(.*)$")
+TASK_FORMAT = "write '- <id> <state>: <title>'"
+
+
+def task_state(text: str) -> tuple[str, str, str] | None:
+    """(class, the state word as written, the rest) for text that opens with a state word."""
+    if text.startswith(CHECK_MARK):
+        return "done", "done", text[len(CHECK_MARK):]
+    for phrase, cls in PHRASES:
+        m = re.match(r"(\*\*|__|\*|_|`)?(" + re.escape(phrase) + r")\1?(?![\w-])", text, re.I)
+        if m:
+            return cls, m.group(2), text[m.end():]
+    return None
+
+
+def section_span(lines: list[str], heading: re.Pattern) -> tuple[int, int] | None:
+    """The lines of the section heading opens: its heading up to the next H1 or H2, or the end."""
+    inside = fenced(lines)
+    start = next((i for i, line in enumerate(lines) if not inside[i] and heading.match(line)), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if not inside[i] and TOP_HEADING.match(lines[i])),
+               len(lines))
+    return start, end
+
+
+def task_details(lines: list[str]) -> tuple[list[Detail], list[str]]:
+    """The entries of the "## Tasks" section, and a warning for every line that is not one.
+
+    Line numbers are the file's own, so this reads the lines as written.
+    """
+    span = section_span(lines, TASKS_HEADING)
+    if span is None:
+        return [], []
+    details: list[Detail] = []
+    warnings: list[str] = []
+    current: Detail | None = None
+    task: TaskItem | None = None
+    gap = False  # a blank line since the description's last line
+    for i in range(span[0] + 1, span[1]):
+        n, line = i + 1, lines[i]
+        if not line.strip():
+            gap = True
+            continue
+        heading = TASK_HEADING.match(line)
+        bullet = BULLET.match(line)
+        if heading:
+            current, task, gap = Detail(plain(heading.group(1)), n), None, False
+            details.append(current)
+        elif HEADING.match(line):
+            warnings.append(f"line {n}: under '## Tasks' a lane or phase is a '### <its name>' heading")
+        elif current is None:
+            warnings.append(f"line {n}: under '## Tasks' a '### <lane or phase>' heading comes first")
+        elif bullet:
+            m = re.match(r"(\S+)\s+(.*)$", bullet.group(2))
+            state = task_state(m.group(2)) if m else None
+            title = re.sub(r"^\s*(:|—|–|-)?\s*", "", state[2]) if state else ""
+            if state is None or task_state(m.group(1)) is not None:
+                warnings.append(f"line {n}: a task under '{current.heading}' needs an id and a state "
+                                f"word; {TASK_FORMAT}")
+                task = None
+            elif not title:
+                warnings.append(f"line {n}: task {m.group(1)} under '{current.heading}' has no title; "
+                                f"{TASK_FORMAT}")
+                task = None
+            else:
+                if any(t.id == m.group(1) for t in current.tasks):
+                    warnings.append(f"line {n}: task {m.group(1)} is listed twice under '{current.heading}'")
+                task = TaskItem(m.group(1), state[0], state[1], title, line=n)
+                current.tasks.append(task)
+        elif line.startswith((" ", "\t")) and current.tasks:
+            nested = NESTED_BULLET.match(line)
+            if task is not None and nested:  # a note; several are one line on the card
+                task.note = f"{task.note} · {nested.group(1).strip()}" if task.note else nested.group(1).strip()
+            elif task is not None and task.note:  # a line that carries on the note
+                task.note += " " + line.strip()
+            elif task is not None:  # or the title
+                task.title += " " + line.strip()
+        elif current.tasks:
+            warnings.append(f"line {n}: text after the task list of '{current.heading}'; its "
+                            f"description goes above the list")
+        elif current.description and gap:
+            warnings.append(f"line {n}: '{current.heading}' has a second paragraph; its description "
+                            f"is one line")
+        else:
+            current.description = f"{current.description} {line.strip()}".strip()
+            gap = False
+    return details, warnings
 
 
 # --- The time log ----------------------------------------------------------------------------
@@ -825,13 +998,7 @@ def time_section(times: Times, now: datetime.datetime) -> str:
 
 def time_section_span(lines: list[str]) -> tuple[int, int] | None:
     """The lines of the "## Time spent" section: its heading up to the next H1 or H2, or the end."""
-    inside = fenced(lines)
-    start = next((i for i, line in enumerate(lines) if not inside[i] and TIME_HEADING.match(line)), None)
-    if start is None:
-        return None
-    end = next((i for i in range(start + 1, len(lines)) if not inside[i] and TOP_HEADING.match(lines[i])),
-               len(lines))
-    return start, end
+    return section_span(lines, TIME_HEADING)
 
 
 def with_time_section(text: str, section: str) -> str:
@@ -883,6 +1050,41 @@ document.querySelectorAll('.tl-task').forEach(function (bar) {
   });
 });
 </script>"""
+
+
+# The page as written opens the timeline and folds every card. This brings each fold back as the
+# viewer left it, keyed by the page's title and the fold's id, and unfolds whatever a link's
+# #fragment names. It runs where it stands, after the folds and before the first paint, so nothing
+# flickers. The memory is the viewer's own browser storage — cookies do not reach the artifact's
+# frame — and every read and write may throw; the page then keeps its defaults.
+FOLD_SCRIPT = """\
+<script>
+(function () {
+  var prefix = 'status-board:' + %s + ':';
+  document.querySelectorAll('details[data-fold]').forEach(function (fold) {
+    var key = prefix + fold.id, saved = null;
+    try { saved = localStorage.getItem(key); } catch (e) { saved = null; }
+    if (saved === 'open') fold.open = true;
+    if (saved === 'closed') fold.open = false;
+    fold.addEventListener('toggle', function () {
+      try { localStorage.setItem(key, fold.open ? 'open' : 'closed'); } catch (e) {}
+    });
+  });
+  function reveal() {
+    var target = location.hash && document.getElementById(location.hash.slice(1));
+    if (!target) return;
+    for (var e = target; e; e = e.parentElement) if (e.tagName === 'DETAILS') e.open = true;
+    target.scrollIntoView({block: 'start'});
+  }
+  window.addEventListener('hashchange', reveal);
+  reveal();
+})();
+</script>"""
+
+
+def fold_script(title: str) -> str:
+    """The script that restores the folds, with the page's title in its storage keys."""
+    return FOLD_SCRIPT % json.dumps(title).replace("</", "<\\/")
 
 
 def step_kind(step: Step) -> str:
@@ -1027,8 +1229,8 @@ def timeline(times: Times, now: datetime.datetime) -> str:
 
     total = duration(span) + (" so far" if running else "")
     separator = "\n        "
-    return f"""    <section class="timeline" aria-label="Time per lane and task">
-      <p class="headline">Where the time went&nbsp;· {total}</p>
+    return f"""    <details class="timeline" id="timeline" data-fold open aria-label="Time per lane and task">
+      <summary><span class="headline">Timeline&nbsp;· {total}</span></summary>
       <div class="tl-plot">
         {"".join(grid)}
         {separator.join(lanes)}
@@ -1038,41 +1240,229 @@ def timeline(times: Times, now: datetime.datetime) -> str:
         <li><span class="swatch implement"></span>implement</li><li><span class="swatch review"></span>review &amp; fixes</li><li><span class="swatch idle"></span>idle</li>
       </ul>
       <p class="tl-readout" aria-live="polite">Tap a task for its timings.</p>
-    </section>
+    </details>
 {TIMELINE_SCRIPT}"""
 
 
 # --- Rendering -------------------------------------------------------------------------------
 
 
-def ladder(rows: list[Row]) -> str:
-    out, group = [], None
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", plain(text).lower()).strip("-")
+
+
+def meter(r: Row) -> str:
+    """A row's progress under its name: a rung per task, the next one coloured by the row's state,
+    or one continuous bar for a row of more tasks than fit as rungs."""
+    if r.total > MAX_RUNGS:
+        pct = 0 if r.total == 0 else min(100, round(100 * r.done / r.total))
+        extra = " blocked" if r.state == "blocked" else ""
+        return (f'<span class="bar{extra}" aria-hidden="true"><span class="bar-fill" '
+                f'style="width: {pct}%;"></span></span>')
+    rungs = []
+    for i in range(r.total):
+        if i < r.done:
+            cls = "done"
+        elif i == r.done and r.state in ("running", "blocked"):
+            cls = r.state
+        else:
+            cls = "todo"
+        rungs.append(f'<span class="rung {cls}"></span>')
+    return (f'<span class="meter" aria-hidden="true" style="grid-template-columns: '
+            f'repeat({max(r.total, 1)}, minmax(0, 1fr));">' + "".join(rungs) + "</span>")
+
+
+# --- Decisions and follow-ups ---------------------------------------------------------------
+
+# "**Decisions:**" in the plan's section and "## Key rulings" are one card, newest first;
+# "## Follow-ups" is another. Each is a list, and every item reaches its card: a long one shows
+# its first LONG_KEEP and folds the rest behind a line that says how many, never drops them.
+DECISIONS_LABEL = re.compile(r"^\*\*Decisions:\*\*\s*$", re.I)
+RULINGS_HEADING = re.compile(r"^##\s+Key rulings\s*$", re.I)
+FOLLOW_UPS_HEADING = re.compile(r"^##\s+Follow-?ups\s*$", re.I)
+ENTRY_STAMP = re.compile(r"^([*_]{0,2})(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)\1(?:\s*\([^)]*\))?\s*[:—–-]?\s*")
+LONG_KEEP = 5
+
+
+@dataclass
+class Entry:
+    """A decision, a ruling or a follow-up: one list item, its sub-items its notes."""
+    text: str  # Markdown
+    notes: list[str] = field(default_factory=list)
+    stamp: str = ""  # YYYY-MM-DD HH:MM[:SS], when the item opens with one
+    order: int = 0  # its place in the file
+
+
+def list_entries(lines: list[str], start: int, end: int) -> tuple[list[Entry], set[int]]:
+    """The items of the list that opens at or after start, up to end, and the lines they took.
+
+    A top-level item is an entry; an item nested under it is a note; any other indented line
+    carries on the entry or its last note. The list ends at the first line that is none of these.
+    """
+    entries: list[Entry] = []
+    taken: set[int] = set()
+    i = start
+    while i < end and not lines[i].strip():
+        i += 1
+    while i < end:
+        line = lines[i]
+        top = LIST_ITEM.match(line) and not line.startswith(" " * 4)
+        nested = NESTED_BULLET.match(line)
+        if not line.strip():
+            following = next((j for j in range(i + 1, end) if lines[j].strip()), None)
+            if following is None or not (LIST_ITEM.match(lines[following])
+                                         or lines[following].startswith((" ", "\t"))) or not entries:
+                break
+        elif top:
+            entries.append(Entry(LIST_ITEM.sub("", line, count=1).strip(), order=len(entries)))
+        elif entries and nested:
+            entries[-1].notes.append(nested.group(1).strip())
+        elif entries and line.startswith((" ", "\t")):
+            if entries[-1].notes:
+                entries[-1].notes[-1] += " " + line.strip()
+            else:
+                entries[-1].text += " " + line.strip()
+        else:
+            break
+        taken.add(i)
+        i += 1
+    for e in entries:
+        m = ENTRY_STAMP.match(e.text)
+        if m:
+            e.stamp, e.text = m.group(2), e.text[m.end():]
+    return entries, taken
+
+
+def section_entries(lines: list[str], heading: re.Pattern) -> tuple[list[Entry], set[int]]:
+    """A section's list and the lines it took, its heading among them when nothing else is left."""
+    span = section_span(lines, heading)
+    if span is None:
+        return [], set()
+    entries, taken = list_entries(lines, span[0] + 1, span[1])
+    rest = [i for i in range(span[0] + 1, span[1]) if i not in taken and lines[i].strip()]
+    if not rest:
+        taken |= set(range(*span))
+    return entries, taken
+
+
+def decision_entries(lines: list[str], plan_line: int | None) -> tuple[list[Entry], set[int]]:
+    """The plan's "**Decisions:**" list and "## Key rulings", newest first, and the lines they took.
+    Entries with no time keep their order, after the dated ones."""
+    entries: list[Entry] = []
+    taken: set[int] = set()
+    inside = fenced(lines)
+    if plan_line is not None:
+        end = next((i for i in range(plan_line + 1, len(lines)) if not inside[i] and TOP_HEADING.match(lines[i])),
+                   len(lines))
+        label = next((i for i in range(plan_line + 1, end) if not inside[i] and DECISIONS_LABEL.match(lines[i])),
+                     None)
+        if label is not None:
+            entries, taken = list_entries(lines, label + 1, end)
+            taken.add(label)
+    rulings, more = section_entries(lines, RULINGS_HEADING)
+    entries += rulings
+    for n, e in enumerate(entries):
+        e.order = n
+    dated = sorted((e for e in entries if e.stamp), key=lambda e: (e.stamp, e.order), reverse=True)
+    return dated + [e for e in entries if not e.stamp], taken | more
+
+
+def entry_row(e: Entry, dated: bool) -> str:
+    when = f"{e.stamp[5:10]} {e.stamp[11:16]}" if e.stamp else "—"
+    column = f'<span class="tn">{when}</span>' if dated else '<span class="tn" aria-hidden="true">•</span>'
+    notes = "".join(f'<span class="tnote">{inline(n)}</span>' for n in e.notes)
+    return f"<li>{column}<span class=\"tt\">{inline(e.text)}{notes}</span></li>"
+
+
+def entries_card(key: str, name: str, count: str, desc: str, entries: list[Entry], dated: bool) -> str:
+    """A folded card of entries; past LONG_LIST, the ones after the first LONG_KEEP fold behind a
+    nested line, so every one stays on the page without a script."""
+    rows = [entry_row(e, dated) for e in entries]
+    kind = "tasks entries" if dated else "tasks entries undated"
+    body = f'<ol class="{kind}">' + "".join(rows[:LONG_KEEP if len(rows) > LONG_LIST else None]) + "</ol>"
+    if len(rows) > LONG_LIST:
+        body += (f'<details class="earlier"><summary>{len(rows) - LONG_KEEP} earlier'
+                 f'<span class="show">&nbsp;· show all</span><span class="hide">&nbsp;· hide</span></summary>'
+                 f'<ol class="{kind}">' + "".join(rows[LONG_KEEP:]) + "</ol></details>")
+    desc_html = f'<span class="pdesc">{desc}</span>' if desc else ""
+    return (f'      <details class="phase list" id="{key}" data-fold><summary><span class="pname">{name}</span>'
+            f'<span class="count">{count}</span>{desc_html}</summary><div class="pbody">{body}</div></details>')
+
+
+def card_name(r: Row) -> str:
+    """A card's name: "P4: Fast interpreter" as its id, P4, then its name; a name with no colon
+    is all name."""
+    markup = r.markup or html.escape(r.name)
+    pid, colon, rest = markup.partition(": ")
+    if not colon or not rest.strip():
+        return inline(markup)
+    return f'<span class="pid">{inline(pid)}</span> {inline(rest)}'
+
+
+def badge(cls: str, label: str) -> str:
+    return f'<span class="badge {cls}">{html.escape(label)}</span>'
+
+
+TASK_MARKS = {"done": "✓", "running": "●", "blocked": "●", "queued": "○"}
+# A list longer than LONG_LIST folds away the done tasks it opens with, but the last KEEP_DONE of
+# them, when that hides at least MIN_EARLIER: the reader sees where the lane is, not where it began.
+LONG_LIST = 8
+KEEP_DONE = 2
+MIN_EARLIER = 3
+
+
+def task_row(key: str, t: TaskItem) -> str:
+    note = f'<span class="tnote">{inline(t.note)}</span>' if t.note else ""
+    return (f'<li id="{key}-t{slug(t.id) or "x"}" class="{t.state}"><span class="tn">'
+            f'<span class="mark" aria-hidden="true">{TASK_MARKS[t.state]}</span>{html.escape(t.id)}</span>'
+            f'<span class="tt">{inline(t.title)} {badge(t.state, t.label)}{note}</span></li>')
+
+
+def task_list(key: str, tasks: list[TaskItem]) -> str:
+    """The card's tasks; a long list's opening run of done ones folded behind a line that says so."""
+    opening = next((i for i, t in enumerate(tasks) if t.state != "done"), len(tasks))
+    hidden = opening - KEEP_DONE if len(tasks) > LONG_LIST else 0
+    out = ""
+    if hidden >= MIN_EARLIER:
+        out = (f'<details class="earlier"><summary>{hidden} earlier tasks done'
+               f'<span class="show">&nbsp;· show all</span><span class="hide">&nbsp;· hide</span></summary>'
+               '<ol class="tasks">' + "".join(task_row(key, t) for t in tasks[:hidden]) + "</ol></details>")
+        tasks = tasks[hidden:]
+    return out + '<ol class="tasks">' + "".join(task_row(key, t) for t in tasks) + "</ol>"
+
+
+def cards(rows: list[Row]) -> str:
+    """A card per progress row: its name, N/M, state and meter, and — folded until the reader
+    opens it — the row's other columns and its task list. Every card starts folded; the page's
+    script reopens the ones this viewer left open."""
+    out, group, keys = [], None, set()
     grouped = len({r.group for r in rows}) > 1
     for r in rows:
         if grouped and r.group != group:
             group = r.group
             out.append(f'      <p class="ladder-group">{html.escape(group or "Progress")}</p>')
-        head = (f'<p class="lane-name">{html.escape(r.name)} '
-                f'<span class="lane-count">{r.done}/{r.total}</span></p>')
-        if r.total > MAX_RUNGS:
-            pct = 0 if r.total == 0 else min(100, round(100 * r.done / r.total))
-            extra = " blocked" if r.state == "blocked" else ""
-            body = (f'<div class="bar{extra}"><span class="bar-fill" style="width: {pct}%;">'
-                    f'</span></div>')
-        else:
-            rungs = []
-            for i in range(r.total):
-                if i < r.done:
-                    cls = "done"
-                elif i == r.done and r.state in ("running", "blocked"):
-                    cls = r.state
-                else:
-                    cls = "todo"
-                rungs.append(f'<li class="rung {cls}"><span class="rung-n">{i + 1}</span></li>')
-            dense = " dense" if r.total > DENSE else ""
-            body = (f'<ol class="ladder{dense}" style="grid-template-columns: '
-                    f'repeat({max(r.total, 1)}, minmax(0, 1fr));">' + "".join(rungs) + "</ol>")
-        out.append(f'      <div class="lane">{head}{body}</div>')
+        key = base = "phase-" + (slug(r.name) or "row")
+        suffix = 1
+        while key in keys:
+            suffix += 1
+            key = f"{base}-{suffix}"
+        keys.add(key)
+        detail = r.detail or Detail(r.name, 0)
+        remark = f' <span class="premark">{inline(r.remark)}</span>' if r.remark else ""
+        desc = f'<span class="pdesc">{inline(detail.description)}</span>' if detail.description else ""
+        head = (f'<span class="pname">{card_name(r)}</span>'
+                f'<span class="count">{r.done}/{r.total}</span>'
+                f'<span class="pstate">{badge(r.state if r.state != "other" else "queued", r.label)}{remark}</span>'
+                f'{desc}{meter(r)}')
+        extras = [f"<b>{html.escape(plain(h))}:</b> {inline(cell)}" for h, cell in r.extras if plain(cell)]
+        body = [f'<p class="meta">{" · ".join(extras)}</p>'] if extras else []
+        if detail.tasks:
+            body.append(task_list(key, detail.tasks))
+        if body:
+            out.append(f'      <details class="phase {r.state}" id="{key}" data-fold><summary>{head}</summary>'
+                       f'<div class="pbody">{"".join(body)}</div></details>')
+        else:  # nothing to unfold
+            out.append(f'      <div class="phase {r.state}" id="{key}"><div class="phead">{head}</div></div>')
     return "\n".join(out)
 
 
@@ -1110,13 +1500,17 @@ def render(text: str, *, title: str | None = None, source_name: str = "STATUS.md
     warnings = nested_list_warnings(original) + timestamp_warnings(original)
     lines = separate_blocks(original)
 
-    # The progress tables: collect their rows, and turn each state cell into a chip. The time
-    # section's tables are generated timings, never progress, whatever a log's ids and titles say.
+    # The progress tables: collect their rows, each drawn as a card in the table's place. The time
+    # section's tables are generated timings, never progress, whatever a log's ids and titles say,
+    # and a table under "## Tasks" is not progress either.
     rows: list[Row] = []
+    progress_tables: set[int] = set()
     count_nouns, row_nouns = set(), set()
     timings = time_section_span(lines) or (0, 0)
+    detail_lines = section_span(lines, TASKS_HEADING) or (0, 0)
     for table in find_tables(lines):
-        columns = None if timings[0] <= table.start < timings[1] else progress_columns(table)
+        generated = timings[0] <= table.start < timings[1] or detail_lines[0] <= table.start < detail_lines[1]
+        columns = None if generated else progress_columns(table)
         if columns is None:
             continue
         name_col, count_col, state_col, guessed = columns
@@ -1137,16 +1531,45 @@ def render(text: str, *, title: str | None = None, source_name: str = "STATUS.md
             state = state_of(cells[state_col])
             if done > total:
                 warnings.append(f"{name}: {done}/{total} counts more tasks done than there are")
+            extras = [(table.header[c], cells[c]) for c in range(len(cells))
+                      if c not in (name_col, count_col, state_col)]
             if state is None:
                 warnings.append(f"{name}: state '{plain(cells[state_col])}' is not one this page "
                                 f"knows; it is drawn as queued")
-                cls, finished_as = "other", ""
+                cls, finished_as, label = "other", "", plain(cells[state_col])
             else:
                 cls, phrase = state
                 finished_as = phrase if cls == "done" else ""
-                cells[state_col] = chip(cells[state_col], cls, phrase)
-            rows.append(Row(name, done, total, cls, finished_as, table.group))
-            lines[table.start + 2 + k] = "| " + " | ".join(cells) + " |"
+                label = {"": "queued", CHECK_MARK: "done"}.get(phrase, phrase)
+            markup = cells[name_col] if name_col is not None else name
+            said = task_state(cells[state_col].strip()) if state else None
+            remark = re.sub(r"^[\s:—–-]+", "", said[2]) if said else ""
+            rows.append(Row(name, done, total, cls, finished_as, table.group, label, extras,
+                            markup=markup, remark=remark))
+        # Its cards carry every column of the table, so the body does not repeat it.
+        progress_tables.update(range(table.start, table.start + 2 + len(table.rows)))
+
+    # The task detail: each "### <row>" under "## Tasks" goes to the card of the row it names, by
+    # its full name or the short one before its colon.
+    details, detail_warnings = task_details(original)
+    warnings += detail_warnings
+    for d in details:
+        named = [r for r in rows if plain(r.name).lower() == d.heading.lower()]
+        named = named or [r for r in rows if short(plain(r.name)).lower() == d.heading.lower()]
+        if len(named) != 1:
+            warnings.append(f"line {d.line}: '### {d.heading}' under '## Tasks' names "
+                            + ("no row of a progress table" if not named else
+                               f"{len(named)} rows of the progress tables; name it in full"))
+            continue
+        r = named[0]
+        if r.detail is not None:
+            warnings.append(f"line {d.line}: '{r.name}' has a second entry under '## Tasks'")
+            continue
+        r.detail = d
+        finished = sum(1 for t in d.tasks if t.state == "done")
+        if d.tasks and (finished, len(d.tasks)) != (r.done, r.total):
+            warnings.append(f"line {d.line}: '{d.heading}' lists {finished} of {len(d.tasks)} tasks "
+                            f"done, but its row says {r.done}/{r.total}")
 
     # The masthead: title, the Last-updated stamp, and the headline.
     h1 = next((i for i, line in enumerate(lines) if re.match(r"#\s", line)), None)
@@ -1186,7 +1609,20 @@ def render(text: str, *, title: str | None = None, source_name: str = "STATUS.md
     # The body: everything but the H1, the preamble under it and the stamp, which the masthead
     # carries. The preamble is dropped only when no heading sits between it and the stamp.
     # The time section stays in the file; on the page the timeline figure stands for it.
-    drop = set(range(*timings))
+    decisions, decision_lines = decision_entries(lines, plan_line)
+    follow_ups, follow_up_lines = section_entries(lines, FOLLOW_UPS_HEADING)
+    lists = []
+    if decisions:
+        newest = max((e.stamp for e in decisions if e.stamp), default="")
+        lists.append(entries_card("decisions", "Decisions", str(len(decisions)),
+                                  f"newest {newest[5:10]} {newest[11:16]}" if newest else "", decisions,
+                                  dated=True))
+    if follow_ups:
+        lists.append(entries_card("follow-ups", "Follow-ups", f"{len(follow_ups)} open", "", follow_ups,
+                                  dated=False))
+    lists_html = ('    <div class="phases lists">\n' + "\n".join(lists) + "\n    </div>") if lists else ""
+    drop = (set(range(*timings)) | set(range(*detail_lines)) | progress_tables | decision_lines
+            | follow_up_lines)
     if h1 is not None:
         drop.add(h1)
     if stamp_line is not None:
@@ -1233,18 +1669,20 @@ def render(text: str, *, title: str | None = None, source_name: str = "STATUS.md
             legend.append('<li><span class="swatch blocked"></span>blocked</li>')
         legend.append('<li><span class="swatch todo"></span>to do</li>')
         legend_html = "".join(legend)
-        # The progress headline sits with the bars it sums, unless no goal took the title from it.
+        # The progress headline sits with the cards it sums, unless no goal took the title from it.
         headline_p = f'      <p class="headline">{headline_html}</p>\n' if goal else ""
         progress = f"""    <section class="ladder-block" aria-label="Progress">
 {headline_p}      <p class="ladder-caption">{caption}</p>
-{ladder(rows)}
+      <div class="phases">
+{cards(rows)}
+      </div>
       <ul class="ladder-legend">
         {legend_html}
       </ul>
     </section>"""
     else:
-        progress = ('    <p class="note">No progress table: bars are drawn from a table with an '
-                    'N/M column and a State column.</p>')
+        progress = ('    <p class="note">No progress table: a card per lane or phase is drawn from a '
+                    'table with an N/M column and a State column.</p>')
 
     if goal:
         title_html = f"    <h1>{inline(goal)}</h1>"
@@ -1257,6 +1695,7 @@ def render(text: str, *, title: str | None = None, source_name: str = "STATUS.md
                    else f"{page_title}: progress, what is running now, and what is next.")
     head = f"""<title>{html.escape(page_title)}</title>
 <meta name="description" content="{html.escape(description)}">
+<meta name="claude:viewport-fit-sides" content="cover">
 {FONT_LINKS}
 <style>
 {THEME}
@@ -1268,7 +1707,9 @@ def render(text: str, *, title: str | None = None, source_name: str = "STATUS.md
 {title_html}
     <p class="updated"><b>Last updated</b>{updated_html}<br><small>Page generated {generated}</small></p>
 {progress}
+{lists_html}
 {figure}
+{fold_script(page_title) if "data-fold" in progress + lists_html + figure else ""}
   </header>
 
   <main>
@@ -1284,7 +1725,7 @@ def render(text: str, *, title: str | None = None, source_name: str = "STATUS.md
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 {head}
 </head>
 <body>
