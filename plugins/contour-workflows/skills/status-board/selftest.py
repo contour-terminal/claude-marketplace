@@ -145,15 +145,37 @@ has("example: the headline sits with the bars, its dot on the first line of a wr
 has("example: the plan's section keeps a heading for what is left of it", "<h2>Plan</h2>", b.page)
 has("example: the summary is the page's description",
     '<meta name="description" content="Done means one pull request to main with', b.page)
-has("example: a list right under a paragraph line is still a list",
-    "<li>2026-03-10 11:42:07: the buffered reader", b.page)
+has("example: a list right under a paragraph line is still a list, and reaches the decisions card",
+    '<li><span class="tn">03-10 11:42</span><span class="tt">the buffered reader', b.page)
 ok("example: the page's title is the goal",
    "Streaming input for the parser, with the cache and CLI to match", text_of("title", b.page))
 ok("example: rungs done", 10, p.count("rung done"))
 ok("example: one current rung per running lane", 2, p.count("rung running"))
 ok("example: rungs to do", 7, p.count("rung todo"))
 ok("example: no blocked rung", 0, p.count("rung blocked"))
-ok("example: chips", (1, 2, 1), (p.count("chip done"), p.count("chip running"), p.count("chip queued")))
+ok("example: a badge per card", (1, 2, 1),
+   (p.count("badge done"), p.count("badge running"), p.count("badge queued")))
+ok("example: a card per row, each folded, with its other columns inside",
+   (4, 0, 4), (len(re.findall(r'<details class="phase (?!list)', b.page)), len(re.findall(r"<details[^>]*\sopen", b.page)),
+               b.page.count('<p class="meta"><b>Where it is:</b>')))
+has("example: a card's name: its id before the colon, then the rest, keeping its inline code",
+    '<span class="pname"><span class="pid">CLI</span> <code>watch</code> subcommand</span>', b.page)
+has("example: the meter under it", '<span class="meter" aria-hidden="true" style="grid-template-columns: '
+    'repeat(4, minmax(0, 1fr));"><span class="rung done"></span><span class="rung done"></span>'
+    '<span class="rung running"></span><span class="rung todo"></span></span>', b.page)
+ok("example: no task list without task detail", 0, p.count("tasks"))
+has("example: the fold script, keyed by the page's title",
+    "var prefix = 'status-board:' + \"Streaming input for the parser, with the cache and CLI to match\" + ':';",
+    b.page)
+has("... every read of the storage guarded",
+    "try { saved = localStorage.getItem(key); } catch (e) { saved = null; }", b.page)
+has("... and every write", "try { localStorage.setItem(key, fold.open ? 'open' : 'closed'); } catch (e) {}",
+    b.page)
+has("... no cookies", "cookie", b.page, present=False)
+ok("... after the folds it restores, so they are set before the first paint", True,
+   b.page.rindex("data-fold><summary>") < b.page.index("var prefix") < b.page.index("<main>"))
+ok("every card is a fold the script restores, the decisions and follow-ups among them", 6,
+   b.page.count('data-fold><summary>'))
 has("example: the caption names running lanes by their short name",
     "In progress: <strong>Cache, CLI</strong>", b.page)
 has("example: no Blocked caption without a blocked lane", "Blocked:", b.page, present=False)
@@ -163,7 +185,7 @@ has("example: the preamble is dropped", "Local-only tracker", b.page, present=Fa
 has("example: the stamp line is not repeated in the body", "Last updated:", b.page, present=False)
 has("example: Now lead-in", '<strong class="lead now">Now</strong>', b.page)
 has("example: Next lead-in", '<strong class="lead next">Next</strong>', b.page)
-ok("example: every table scrolls in its own box", 1, p.count("table-wrap"))
+ok("example: the cards stand in for the progress table", 0, p.count("table-wrap"))
 ok("example: one table, so no group labels", 0, p.count("ladder-group"))
 has("example: the fragment is not a whole document", "<!doctype", b.page, present=False)
 
@@ -176,7 +198,8 @@ ok("no-progress-table: headline falls back to the plan",
 ok("no-progress-table: no progress headline under the title", 0, p.count("headline"))
 ok("no-progress-table: the absence is said", 1, p.count("note"))
 ok("no-progress-table: no ladder", 0, p.count("ladder-block"))
-ok("no-progress-table: no chips", 0, sum(c.startswith("chip") for c in p.classes))
+ok("no-progress-table: no badges", 0, sum(c.startswith("badge") for c in p.classes))
+ok("no-progress-table: no fold script without a card to fold", False, "status-board:open" in b.page)
 has("no-progress-table: the table is still rendered", "<td>1204/1204</td>", b.page)
 
 # several-tables.md: two progress tables of Workstream / Steps done / Status, one code fence.
@@ -186,8 +209,10 @@ ok("several-tables: rows from both tables, none from the fence", 5, len(b.rows))
 ok("several-tables: headline takes both nouns from the headers",
    "7 of 15 steps done · 2 of 5 workstreams done", b.headline)
 ok("several-tables: rungs", (7, 1, 7), (p.count("rung done"), p.count("rung running"), p.count("rung todo")))
-ok("several-tables: chips (bold done, check mark, in progress, empty, not started)",
-   (2, 1, 2), (p.count("chip done"), p.count("chip running"), p.count("chip queued")))
+ok("several-tables: badges (bold done, check mark, in progress, empty, not started)",
+   (2, 1, 2), (p.count("badge done"), p.count("badge running"), p.count("badge queued")))
+ok("several-tables: a card with nothing to unfold is not a fold",
+   4, b.page.count('<div class="phead">'))
 ok("several-tables: a group label per table",
    ["Phase 1: configure", "Phase 2: test and package"],
    re.findall(r'<p class="ladder-group">(.*?)</p>', b.page))
@@ -204,10 +229,84 @@ ok("blocked: rungs", (7, 1, 2, 3),
 has("blocked: the caption names the blocked lanes",
     "Blocked: <strong>Converter, Release notes</strong>", b.page)
 has("blocked: the legend gains a blocked swatch", '<span class="swatch blocked"></span>', b.page)
-has("blocked: the chip keeps the rest of the cell",
-    '<span class="chip blocked">blocked</span> — waiting on the schema decision', b.page)
-has("blocked: on hold is blocked", '<span class="chip blocked">on hold</span>', b.page)
+has("blocked: the badge keeps the rest of the cell",
+    '<span class="badge blocked">blocked</span> <span class="premark">waiting on the schema decision</span>',
+    b.page)
+has("blocked: on hold is blocked", '<span class="badge blocked">on hold</span>', b.page)
 has("blocked: Blocked lead-in", '<strong class="lead blocked">Blocked</strong>', b.page)
+
+# tasks.md: example.md's lanes with a "## Tasks" section — a description and a task list each,
+# but the docs lane's, which has no description. 3/3 landed, 2/4 running, 1/3 blocked, 0/2 queued.
+b = render("tasks.md")
+p = check_page("tasks", b)
+ok("tasks: headline", "6 of 12 tasks done · 1 of 4 lanes landed", b.headline)
+ok("tasks: every row has its detail", [3, 4, 3, 2], [len(r.detail.tasks) for r in b.rows])
+ok("tasks: every card is folded", (5, []), (b.page.count('<details class="phase'),
+                                           re.findall(r"<details[^>]*\sopen", b.page)))
+ok("tasks: a description on every card that has one", 3, p.count("pdesc"))
+has("tasks: the description is the paragraph under the heading",
+    '<span class="pdesc">Keys every entry on a hash of its content, so a moved file still hits.</span>',
+    b.page)
+ok("tasks: a task row per task", 12, b.page.count('<li id="phase-'))
+has("tasks: a task row: its number, its title, its badge and its note",
+    '<li id="phase-cache-content-hash-keys-t3" class="running"><span class="tn"><span class="mark" '
+    'aria-hidden="true">●</span>3</span><span class="tt">'
+    'Eviction under memory pressure <span class="badge running">in review</span><span class="tnote">'
+    'review round 1 at <code>9eb3a7c</code></span></span></li>', b.page)
+ok("tasks: a mark per task by its state", ["✓"] * 6 + ["●", "●"] + ["○"] * 4,
+   sorted(re.findall(r'<span class="mark" aria-hidden="true">(.)</span>', b.page),
+          key=lambda m: "✓●○".index(m)))
+has("tasks: a short list folds nothing away", 'class="earlier"', b.page, present=False)
+has("tasks: a title keeps its inline code", "A <code>ByteSource</code> seam the reader takes", b.page)
+ok("tasks: task badges by state, the cards' own among them",
+   (6 + 1, 1 + 1, 1 + 1, 4 + 1),
+   (p.count("badge done"), p.count("badge running"), p.count("badge blocked"), p.count("badge queued")))
+has("tasks: a state word keeps its wording on the badge", '<span class="badge done">landed</span>', b.page)
+has("tasks: the section is off the page", "<h2>Tasks</h2>", b.page, present=False)
+has("tasks: ... and so is its text", "Drop the path-keyed index", b.page.split("<main>")[1], present=False)
+has("tasks: the rulings are a card", '<details class="phase list" id="decisions" data-fold>', b.page)
+
+# phases.md: four phases named "P<n>: <name>", with Needs and Bar columns and a list long enough
+# to fold its opening. 4/4 merged, 9/11 running, 1/3 blocked, 0/2 queued.
+b = render("phases.md")
+p = check_page("phases", b)
+ok("phases: headline", "14 of 20 tasks done · 1 of 4 phases landed", b.headline)
+has("phases: a card's head: its id, its name, its count, its badge, its goal and its meter",
+    '<details class="phase running" id="phase-p2-fast-interpreter" data-fold><summary><span class="pname">'
+    '<span class="pid">P2</span> Fast interpreter</span><span class="count">9/11</span><span class="pstate">'
+    '<span class="badge running">running</span></span><span class="pdesc">Lower validated code once at load '
+    'into a register form and run it by threaded dispatch.</span><span class="meter"', b.page)
+has("phases: Needs and Bar on one line", '<p class="meta"><b>Needs:</b> P1 · <b>Bar:</b> faster than', b.page)
+has("phases: P2's first seven of nine done tasks fold away", '<summary>7 earlier tasks done', b.page)
+ok("phases: one tinted row each for the running and the blocked task", (1, 1),
+   (p.count("running"), p.count("blocked")))
+ok("phases: every card folded", [], re.findall(r"<details class=\"phase[^>]*\sopen", b.page))
+
+# A long list folds away the done tasks it opens with, keeping the last two of them in view.
+long_board = ("# x\n\n**Last updated:** 2026-03-21 17:00:42\n\n## Current plan: y\n\nWhat y is.\n\n"
+              "| Lane | Tasks done | State | Needs | Bar |\n|---|---|---|---|---|\n"
+              "| A | 7/10 | running | B | 95% |\n\n## Tasks\n\n### A\n\n"
+              + "".join(f"- {n} done: T{n}\n" for n in range(1, 8))
+              + "- 8 running: T8\n- 9 queued: T9\n- 10 queued: T10\n")
+b = sp.render(long_board, now=NOW)
+check_page("a long task list", b)
+has("a long list: its opening done tasks but the last two fold behind a line that says so",
+    '<details class="earlier"><summary>5 earlier tasks done<span class="show">&nbsp;· show all</span>'
+    '<span class="hide">&nbsp;· hide</span></summary><ol class="tasks"><li id="phase-a-t1"', b.page)
+ok("... and the rest stay in view", ["6", "7", "8", "9", "10"],
+   re.findall(r'aria-hidden="true">.</span>(\d+)</span>', b.page.split("</details>", 1)[1].split("</details>")[0]))
+has("the row's other columns are one line on the card", '<p class="meta"><b>Needs:</b> B · <b>Bar:</b> 95%</p>',
+    b.page)
+
+# The same board without its "## Tasks" section is the same cards with no task list.
+plain_board = (FIXTURES / "tasks.md").read_text(encoding="utf-8")
+plain_board = plain_board[:plain_board.index("## Tasks")] + plain_board[plain_board.index("## Key rulings"):]
+b = sp.render(plain_board, now=NOW)
+p = check_page("tasks without detail", b)
+ok("without detail: the same cards, folded where there is something to unfold, with no task list or "
+   "description", (3, 1, 0, 0, 0), (len(re.findall(r'<details class="phase (?!list)', b.page)), b.page.count('<div class="phead">'), len(re.findall(r"<details[^>]*\sopen", b.page)),
+                  p.count("tasks"), p.count("pdesc")))
+
 
 # ============================================================================================
 # Edges, inline
@@ -218,6 +317,42 @@ TABLE = "| Lane | Tasks done | State |\n|---|---|---|\n"
 # the line numbers in the warnings it does test stay those of the text above it.
 PLANNED = "\n## Current plan: x\n\nWhat x is.\n"
 STAMPED = "# x\n\n**Last updated:** 2026-03-21 17:00:42\n\n"
+
+# Malformed detail is warned, line by line, and what can be read is still drawn.
+DETAIL = STAMPED + TABLE + "| Alpha: the first | 1/2 | running |\n| Beta | 0/1 | queued |\n" + PLANNED
+b = sp.render(DETAIL + "\n## Tasks\n\n- 1 done: before any heading\n\n### Alpha\n\nWhat alpha does.\n\n"
+              "More about alpha.\n\n- 1 done: First\n- 2 started: Second\n- done: no id\n- 3 queued:\n"
+              "- 1 running: First again\n\nAfter the list.\n\n#### Too deep\n\n### Gamma\n\n"
+              "- 1 queued: Nobody\n", now=NOW)
+# Lines 1-12 are the board; "## Tasks" is line 14.
+ok("malformed detail: a warning per mistake, by its line", [
+    "line 16: under '## Tasks' a '### <lane or phase>' heading comes first",
+    "line 22: 'Alpha' has a second paragraph; its description is one line",
+    "line 25: a task under 'Alpha' needs an id and a state word; write '- <id> <state>: <title>'",
+    "line 26: a task under 'Alpha' needs an id and a state word; write '- <id> <state>: <title>'",
+    "line 27: task 3 under 'Alpha' has no title; write '- <id> <state>: <title>'",
+    "line 28: task 1 is listed twice under 'Alpha'",
+    "line 30: text after the task list of 'Alpha'; its description goes above the list",
+    "line 32: under '## Tasks' a lane or phase is a '### <its name>' heading",
+    "line 34: '### Gamma' under '## Tasks' names no row of a progress table",
+], b.warnings)
+ok("... and the tasks it could read are drawn, matched by the short name", ["1", "1"],
+   [t.id for t in b.rows[0].detail.tasks])
+b = sp.render(STAMPED + TABLE + "| A | 0/1 | queued |\n| A | 0/1 | queued |\n" + PLANNED
+              + "\n## Tasks\n\n### A\n\n- 1 queued: x\n", now=NOW)
+ok("a heading two rows share is warned", ["line 16: '### A' under '## Tasks' names 2 rows of the "
+                                          "progress tables; name it in full"], b.warnings)
+b = sp.render(DETAIL + "\n## Tasks\n\n### Alpha\n\n- 1 done: One\n- 2 done: Two\n", now=NOW)
+ok("a task list that disagrees with its row's count is warned",
+   ["line 16: 'Alpha' lists 2 of 2 tasks done, but its row says 1/2"], b.warnings)
+b = sp.render(DETAIL + "\n## Tasks\n\n### Beta\n\n- 1 **queued** — Wait\n    continued\n"
+              "    - a note\n    - and another\n", now=NOW)
+ok("a state word in bold and an em dash after it read the same; nested lines carry on the task",
+   ([], "queued", "Wait continued", "a note · and another"),
+   (b.warnings, b.rows[1].detail.tasks[0].label, b.rows[1].detail.tasks[0].title,
+    b.rows[1].detail.tasks[0].note))
+b = sp.render(DETAIL + "\n## Tasks\n\n### Beta\n\n| Beta | 9/9 | done |\n|---|---|---|\n", now=NOW)
+ok("a table under '## Tasks' is not progress", 2, len(b.rows))
 
 b = sp.render("# x\n\n" + TABLE + "| A | 1/2 | running |\n" + PLANNED, now=NOW)
 ok("no stamp: warned", ["no **Last updated:** line; the page says so"], b.warnings)
@@ -246,8 +381,8 @@ has("a long row is a bar, not fifty rungs", '<span class="bar-fill" style="width
 ok("... with no rungs", 0, Page(b.page).count("rung todo"))
 
 b = sp.render("# x\n\n" + TABLE + "| Build & test | 0/13 | queued |\n" + PLANNED, now=NOW)
-has("lane names are escaped in the ladder", "Build &amp; test <span", b.page)
-has("more than twelve rungs drop their numbers", 'class="ladder dense"', b.page)
+has("lane names are escaped on the card", '<span class="pname">Build &amp; test</span>', b.page)
+ok("thirteen tasks are thirteen rungs", 13, Page(b.page).count("rung todo"))
 
 b = sp.render("# x\n\n" + TABLE + "| A | 1/1 | done |\n" + PLANNED, title="Custom board", now=NOW)
 ok("--title overrides the goal", "Custom board", text_of("title", b.page))
@@ -276,7 +411,7 @@ b = sp.render(STAMPED + "## Current plan: y\n\nWhat y is,\nover two lines.\n\n##
 has("a summary over several lines is one lede", '<p class="lede">What y is, over two lines.</p>', b.page)
 has("a plan section with nothing but its summary leaves no empty heading", "<h2>Plan</h2>", b.page,
     present=False)
-has("... and the next section stays", "<h2>Key rulings</h2>", b.page)
+has("... and the rulings are a card", '<span class="tn">—</span><span class="tt">one</span>', b.page)
 b = sp.render(STAMPED + "## Current plan: `watch` mode\n\nWhat it is.\n", now=NOW)
 has("a goal keeps its inline code", "<h1><code>watch</code> mode</h1>", b.page)
 ok("... which the page's title drops", "watch mode", text_of("title", b.page))
@@ -317,21 +452,63 @@ ok("nesting at two or three spaces is warned, at four it is not",
 
 b = sp.render(STAMPED + "Progress:\n" + TABLE + "| A | 1/2 | running |\n" + PLANNED, now=NOW)
 ok("a table right under a paragraph line is still a table", 1, len(b.rows))
-has("... and is rendered as one", "<td>1/2</td>", b.page)
+has("... and is drawn as a card", '<span class="count">1/2</span>', b.page)
 
 b = sp.render(STAMPED + "| Lane | Due | State |\n|---|---|---|\n| A | 2026/10/01 | running |\n"
               + PLANNED, now=NOW)
 ok("a slash date is not a count", (0, []), (len(b.rows), b.warnings))
 
 b = sp.render(STAMPED + TABLE + "| A | 1/1 | [done](#pr-12) |\n" + PLANNED, now=NOW)
-has("a linked state word keeps its link, and appears once",
-    '<td><a href="#pr-12"><span class="chip done">done</span></a></td>', b.page)
+has("a linked state word is still read as its state", '<span class="badge done">done</span>', b.page)
 
 b = render("example.md", standalone=True)
 p = check_page("standalone", b)
 ok("standalone: a whole document", True, b.page.startswith("<!doctype html>"))
 has("standalone: charset", '<meta charset="utf-8">', b.page)
-has("standalone: viewport", '<meta name="viewport" content="width=device-width, initial-scale=1">', b.page)
+has("standalone: viewport, covering the safe areas",
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">', b.page)
+
+# Decisions and follow-ups: every entry reaches a folded card, the decisions newest first.
+b = render("example.md")
+page = b.page
+has("decisions: one folded card, its count and newest time in its summary",
+    '<details class="phase list" id="decisions" data-fold><summary><span class="pname">Decisions</span>'
+    '<span class="count">4</span><span class="pdesc">newest 03-12 09:15</span></summary>', page)
+ok("decisions: newest first, the plan's and the rulings' together, undated ones last",
+   ["03-12 09:15", "03-10 11:42", "—", "—"],
+   re.findall(r'<span class="tn">([^<]*)</span>', page.split('id="decisions"')[1].split("</details>")[0]))
+for entry in ("the buffered reader stays for one release", "the cache keys on content hashes",
+              "A file that changes while it is streamed", "<code>watch</code> reports each change once"):
+    has(f"decisions: every entry present: {entry[:30]}", entry, page.split('id="decisions"')[1])
+has("follow-ups: one folded card, its count open",
+    '<details class="phase list" id="follow-ups" data-fold><summary><span class="pname">Follow-ups</span>'
+    '<span class="count">1 open</span></summary>', page)
+has("follow-ups: its entry", "The benchmark suite still measures the buffered reader only.",
+    page.split('id="follow-ups"')[1])
+for gone in ("<h2>Key rulings</h2>", "<h2>Follow-ups</h2>", "<strong>Decisions:</strong>"):
+    has(f"the body no longer repeats {gone}", gone, page.split("<main>")[1], present=False)
+has("the plan keeps what is left of it", "<h2>Plan</h2>", page)
+
+ENTRIES = (STAMPED + "## Current plan: x\n\nWhat x is.\n\n**Decisions:**\n"
+           + "".join(f"- 2026-03-{d:02d} 10:00:00: decision {d}\n" for d in range(1, 11))
+           + "    - why the last one\n\n## Key rulings\n\n- an undated ruling\n\nA closing remark.\n\n"
+           "## Follow-ups\n\n" + "".join(f"- follow-up {n}\n" for n in range(1, 4)))
+b = sp.render(ENTRIES, now=NOW)
+check_page("long decisions", b)
+dec = b.page.split('id="decisions"')[1].split('id="follow-ups"')[0]
+ok("a long list: newest first, every one on the page",
+   [f"03-{d:02d} 10:00" for d in range(10, 0, -1)] + ["—"], re.findall(r'<span class="tn">([^<]*)</span>', dec))
+has("... the earliest folded behind a nested line, readable without a script",
+    '<details class="earlier"><summary>6 earlier<span class="show">&nbsp;· show all</span>', dec)
+ok("... five in view before it", 5, dec.split('class="earlier"')[0].count("<li>"))
+has("a sub-item is a muted note line", 'decision 10<span class="tnote">why the last one</span>', dec)
+has("text in a section beside its list stays in the body, under its heading",
+    "<h2>Key rulings</h2>\n<p>A closing remark.</p>", b.page)
+has("follow-ups: three open", '<span class="count">3 open</span>', b.page)
+ok("... in the order written", ["follow-up 1", "follow-up 2", "follow-up 3"],
+   re.findall(r"follow-up \d", b.page.split('id="follow-ups"')[1]))
+b = sp.render(STAMPED + PLANNED, now=NOW)
+ok("no decisions and no follow-ups: no such cards", 0, b.page.count('class="phase list"'))
 
 # ============================================================================================
 # The theme contract
@@ -353,9 +530,25 @@ colours = light - {"font-body", "font-mono"}
 ok("dark tokens under the media query, guarded by :not([data-theme=light])", colours, media)
 ok("dark tokens again under [data-theme=dark]", colours, forced)
 has("body has an explicit background", "background: var(--bg);", block(r"(?m)^body"))
-has("a 16px side gutter", "padding-inline: 16px;", block(r"(?m)^body"))
+has("a 16px side gutter, widened to the safe areas",
+    "padding-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));",
+    block(r"(?m)^body"))
+has("... and above and below", "env(safe-area-inset-top, 0px)", block(r"(?m)^body"))
+has("the artifact is asked to cover the sides", '<meta name="claude:viewport-fit-sides" content="cover">', css)
 has("tables scroll in their own box", "overflow-x: auto;", block(r"\.table-wrap"))
 has("font stacks fall back to system fonts", "system-ui", block(r"(?m)^:root"))
+
+# Nothing scrolls the body sideways at 400px: inside the two 16px gutters 368px are left, so no
+# fixed width or minimum may ask for more, and every grid track that holds text can shrink.
+widths = [(m.group(0), float(m.group(2)) * (16 if m.group(3) == "rem" else 1))
+          for m in re.finditer(r"(?<![\w-])(min-width|width):\s*([\d.]+)(rem|px)", sp.LAYOUT)]
+ok("no fixed width wider than a 400px screen leaves", [], [w for w, px in widths if px > 368])
+has("a task row: a 6rem number column, a .75rem gap, a title column that shrinks",
+    "grid-template-columns: 6rem minmax(0, 1fr); gap: 0.75rem;", block(r"ol\.tasks li"))
+has("... and a number too long for its column wraps inside it rather than over the title",
+    "overflow-wrap: anywhere;", block(r"(?m)^\.tn"))
+has("a card's head shrinks with the screen", "grid-template-columns: minmax(0, 1fr) auto;",
+    block(r"\.phase > summary, \.phead"))
 
 # ============================================================================================
 # The time log and the Time spent section
@@ -550,7 +743,7 @@ p = check_page("example with timings", b)
 ok("example with timings: the progress is still the board's own", (4, "10 of 19 tasks done · 1 of 4 lanes landed"),
    (len(b.rows), b.headline))
 has("example with timings: the section is off the page", "<h2>Time spent</h2>", b.page, present=False)
-ok("example with timings: the board's progress is the only table", 1, p.count("table-wrap"))
+ok("example with timings: no table on the page, progress or timings", 0, p.count("table-wrap"))
 span = sp.time_section_span(sp.with_time_section(board_text, section).split("\n"))
 timing_tables = [t for t in sp.find_tables(sp.with_time_section(board_text, section).split("\n"))
                  if span[0] <= t.start < span[1]]
@@ -690,6 +883,14 @@ check_page("example with a figure", b)
 ok("the figure sits between the progress bars and the plan", True,
    b.page.index('class="ladder-block"') < b.page.index('class="timeline"') < b.page.index("<h2>Plan</h2>"))
 has("the figure carries its script", "addEventListener", b.page)
+has("the figure is a fold, open by default, that the script restores",
+    '<details class="timeline" id="timeline" data-fold open aria-label="Time per lane and task">', b.page)
+ok("... its summary line the timeline's span", 1,
+   len(re.findall(r'<summary><span class="headline">Timeline&nbsp;· \d+h \d\dm so far</span></summary>', b.page)))
+ok("... before the fold script that restores it", True,
+   b.page.index('id="timeline"') < b.page.index("var prefix") < b.page.index("<main>"))
+ok("... and the cards stay folded", [], re.findall(r'<details class="phase[^>]*\sopen', b.page))
+ok("one fold script for the cards and the figure", 1, b.page.count("var prefix"))
 ok("the progress headline is unaffected", "10 of 19 tasks done · 1 of 4 lanes landed", b.headline)
 b = sp.render(board_text, now=NOW)
 has("no log: one line in the figure's place", sp.NO_TIMES, b.page)

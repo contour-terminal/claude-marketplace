@@ -159,6 +159,19 @@ Local-only tracker: excluded via `.git/info/exclude`, never committed. Times are
 
 No timed work yet: the log starts at the first dispatch.
 
+## Tasks
+
+### <Lane, as the progress table names it>
+
+<One line on what the lane or phase does.>
+
+- 1 done: <the task's title>
+- 2 done: <the task's title>
+- 3 in review: <the task's title>
+    - <a short note: what it does, or where it is now>
+- 4 queued: <the task's title>
+- 5 queued: <the task's title>
+
 ## Key rulings
 
 - <A question that came up during the run, and how it was settled, so it is not argued again.>
@@ -180,10 +193,45 @@ What the page does with it:
 - The H1 names the project, and in a linked worktree the branch; the page shows it small above
   the title. The preamble line is for someone who opens the file; the page drops everything
   between the H1 and the stamp and says the same in its footer.
-- **Any table with an `N/M` column and a `State` column is drawn as progress bars**, one per row,
-  and the headline sums every such table: *"7 of 19 tasks done · 1 of 4 lanes landed"*. One table
-  per phase works. The first column's header names the rows (`Lane` → lanes, `Phase` → phases) and
-  the count column's header names the unit (`Tasks done` → tasks, `Steps done` → steps).
+- **Any table with an `N/M` column and a `State` column is drawn as a card per row**, in the
+  table's place, and the headline sums every such table: *"7 of 19 tasks done · 1 of 4 lanes
+  landed"*. A card shows the row's name — the part before a colon as its id, `P4: Fast interpreter`
+  → **P4** *Fast interpreter* — its `N/M`, its state as a badge with whatever the cell says after
+  the state word, its one-line description from `## Tasks`, and a meter of a rung per task, the
+  next one amber while the row runs and red while it is blocked; a running or blocked card's border
+  takes the colour too. One table per phase works, each under its heading. The first column's
+  header names the rows (`Lane` → lanes, `Phase` → phases) and the count column's header names the
+  unit (`Tasks done` → tasks, `Steps done` → steps).
+- **Every card starts folded; the timeline starts open.** Unfolding a card shows the row's other
+  columns on one line — *Needs: P3 · Bar: 95 %*, *Where it is: …* — and its task list. A row with
+  nothing to unfold is a plain card. Each fold comes back as the viewer left it: the page keeps it
+  in the viewer's own browser storage, keyed by the page's title and the fold's id (the card's,
+  from its row's name, or `timeline`), and restores it before the first paint. Without the script
+  or the storage — a private window, a refusal — the page keeps those defaults. A link to a card or
+  a task (`#phase-cache`, `#phase-cache-t3`) unfolds it.
+- **Decisions and follow-ups are folded cards too**, under the progress cards, and keep every
+  entry. `**Decisions:**` in the plan's section and `## Key rulings` are one *Decisions* card, its
+  summary the count and the newest time; unfolded, each entry is a row with its time as
+  `MM-DD HH:MM` and its text, newest first, undated ones last. `## Follow-ups` is a *Follow-ups*
+  card, *N open*, in the order written. An item nested under an entry is a note line under it. Past
+  eight entries the card shows five and folds the rest behind *"N earlier · show all"*, which opens
+  in the page without a script. The lists leave the body; any other text in their sections stays
+  there under the section's heading. Their folds are remembered like the others.
+- **`## Tasks` gives the cards their text**, and is optional: a board without it draws the same
+  cards with no description and no task list. Under it, each lane or phase is a
+  `### <name>` heading — its name in the progress table, or the part before its colon
+  (`### Cache` for *Cache: content-hash keys*) — then one line on what it does, shown on the
+  card, then its tasks, one list item each: `- <id> <state>: <title>`. The id is the task's number
+  as the board refers to it (`3`, `2.5`, `19b`), the state is one of the words below, and a note
+  nested four spaces under it — what the task does, or where it is now — is shown under its
+  title; several notes are one line. A task is drawn in a row: its id in a number column with a
+  mark — ✓ done, ● running or blocked, ○ queued — then its title, its state as a badge and its
+  note, the running and blocked rows tinted. A list of more than eight tasks folds away the done
+  tasks it opens with but the last two, behind *"5 earlier tasks done · show all"*. The section
+  itself stays off the page's body. Keep it as current as the table:
+  the renderer warns where a list's tasks done and its length disagree with its row's `N/M`, and
+  at a heading that names no row, a task without an id, a state word or a title, a task listed
+  twice, and any other text in the section.
 - A table with more than one `N/M` column counts the one headed like `Tasks done`. With no such
   header the renderer counts the first and warns, because a `Tests` column of `212/212` ahead of
   the task count would draw an unfinished lane as finished.
@@ -197,7 +245,8 @@ What the page does with it:
   the minute and about a list item that opens with a date and no time, and the page's own
   *Page generated* line carries seconds too. Two entries made in the same minute keep their order,
   and a reader can match an entry to a log line or a commit.
-- **The time log is drawn as a timeline under the progress bars.** One clock axis for every lane,
+- **The time log is drawn as a timeline under the progress cards**, a fold of its own headed
+  *Timeline · <its span>*. One clock axis for every lane,
   with the lane's wall time beside its name; tasks that overlap take a second line within their
   lane. Each task's bar is split by colour into *implement*, *review & fixes* and hatched *idle*;
   a logged stall paints over the rest, and a stall logged against a lane shows where none of its
@@ -255,7 +304,8 @@ whole batch, which is exactly when the owner looked.
    at that second, and a guessed one is a claim nobody checked. A dated entry added in the same edit
    takes its time from the same `date` call, or from the event's own record (a commit, a message)
    when it happened earlier — never from memory.
-2. **The row.** Its `N/M`, its state, and *where it is* — the commit, the PR, what is in review.
+2. **The row.** Its `N/M`, its state, and *where it is* — the commit, the PR, what is in review —
+   and, when the board has `## Tasks`, the task's own line there: its state word and its note.
 3. **`Now` and `Next`.**
 4. **Any count that moved** — a baseline, a test total — wherever the file states it.
 5. **The time log**, when the change is an event it records: stamped before the edit, as below.
@@ -353,7 +403,8 @@ session's own, so this stays parallel-safe. Do the same anywhere the tool refuse
 **A warning is a defect in `STATUS.md`, not in the page**: a missing goal or summary, a missing or
 malformed stamp, a time without its seconds, a dated entry without its time, a count above its
 total, a state word the page does not know, a count column it had to guess, a list nested at fewer
-than four spaces — or in the time log: a line it could not read, a record that matches nothing
+than four spaces, a `## Tasks` entry that matches no row, disagrees with its row's count or holds a
+task it cannot read — or in the time log: a line it could not read, a record that matches nothing
 logged before it. Fix the file and render again; do not publish over a warning.
 
 The renderer needs the `markdown` package and says so in one line — `pip install markdown` — when it
