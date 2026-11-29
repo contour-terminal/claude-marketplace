@@ -86,6 +86,8 @@ a few small tickets deep — see the `/sprint-dev` and `/sprint-batch` rows belo
 | `/sprint-performance` | How the sprint is trending rather than where it stands — throughput per day and per week, a burnup that shows scope changes instead of hiding them, cycle time split into queue/build/review with medians and p90, aging work in progress, integrity checks, and a forecast range rather than a date. Reconstructs the history the board does not store, from issue, commit and PR timestamps, and names what it could not determine. Renders as terminal tables and as a charted HTML report. Measures components, never people. |
 | `/status-board [init\|update\|publish]` | A local, never-committed `STATUS.md` kept current at every state change — stamped from `date` to the second, as is every dated entry, its body rewritten at each milestone rather than just its header — and republished after every edit as a phone-friendly page at one private artifact URL, so the owner has one link that is always current. The page is titled with what the work is about, with a short summary beside it. Every worktree, the main one included, keeps a board, a page and a link of its own, so sessions in parallel worktrees never write over each other's. Any table with an `N/M` column and a state column becomes a folded card per lane or phase — its state, count and a meter — which unfolds to the row's task list, from an optional `## Tasks` section that gives each a one-line description and every task its id, state, title and note. Every board says where the time went, from a time log stamped at the moment of each dispatch, report, completion and step: the page draws a timeline with every lane on one clock and each task's bar split into implement, review and fixes, and idle, while `STATUS.md` keeps the tables per lane or phase, per task and per step of a long task, with wall time beside summed step time and every idle stall named. For a run with no project board, or alongside one. |
 
+| `/quiet-mode [on\|off\|status\|sweep]` | Keeps the machine quiet while work goes on — for a sleeping household, a game, a call. Nice does not quiet a fan, so it pins this user's heavy work (compilers, linkers, build tools, test runners, qemu and wine, analysis tools) onto a few CPUs at the lowest CPU and I/O priority, pauses fuzzers with `SIGSTOP`, and briefs every agent with one rule line. It touches nothing else: no browser, game or desktop, and no benchmark already pinned to its own core. A sweep at each check-in pins whatever escaped; `off` restores each process's own affinity and resumes what it paused, recognizing processes by PID and start time so a recycled PID is never touched. Linux. Works in any project. |
+
 `/sprint-status` answers "where are we"; `/sprint-performance` answers "are we speeding up or slowing
 down, and which stage is slow". The first is a snapshot, the second a derivative. `/status-board`
 keeps the answer to "where are we" in a local file and one private page, for a run that has no
@@ -356,6 +358,13 @@ linked worktree. CI runs it with the manifest checks; locally it needs `pip inst
 
 ```
 python3 plugins/contour-workflows/skills/status-board/selftest.py
+```
+
+A change to quiet mode runs its self-test, which drives the script against a fake process table, so
+no process of the machine is touched:
+
+```
+python3 plugins/contour-workflows/skills/quiet-mode/selftest.py
 ```
 
 Then install from a local path to try changes before pushing:
