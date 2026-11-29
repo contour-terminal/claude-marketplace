@@ -834,7 +834,7 @@ def fold_times(records: list[dict]) -> Times:
         elif event == "report" and task is not None:
             task.report = task.report or stamp(r.get("at")) or logged  # the first one counts
         elif event == "done" and task is not None:
-            task.done = logged
+            task.done = stamp(r.get("at")) or logged  # a late-logged completion carries its own time
             if isinstance(r.get("fix_rounds"), int):
                 task.fix_rounds = r["fix_rounds"]
         elif event == "step" and task is not None and step is None:

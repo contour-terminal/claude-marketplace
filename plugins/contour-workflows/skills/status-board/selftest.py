@@ -684,6 +684,12 @@ try:
          "2026-03-21 09:03:01 is not between task 1.1's start and now"),
         ("negative fix rounds", ((9, 3, 0), "done", "1.1", "--fix-rounds", "-1"),
          "--fix-rounds counts rounds; it cannot be negative"),
+        ("a done time without its seconds", ((9, 3, 0), "done", "1.1", "--at", "2026-03-21 09:02"),
+         "'2026-03-21 09:02' is not YYYY-MM-DD HH:MM:SS"),
+        ("a done before its dispatch", ((9, 3, 0), "done", "1.1", "--at", "2026-03-21 08:59:59"),
+         "2026-03-21 08:59:59 is not between task 1.1's start and now"),
+        ("a done after now", ((9, 3, 0), "done", "1.1", "--at", "2026-03-21 09:03:01"),
+         "2026-03-21 09:03:01 is not between task 1.1's start and now"),
         ("a step of a task never started", ((9, 3, 0), "step", "9.9", "a", "x"), "task 9.9 was never started"),
         ("the end of a step never started", ((9, 3, 0), "step-done", "1.1", "a"), "task 1.1 has no step a"),
         ("a stall for nothing in the log", ((9, 3, 0), "idle", "7", "2026-03-21 09:00:00", "x"),
@@ -710,6 +716,10 @@ try:
     event((10, 30, 0), "step-done", "1.1", "build", "--note", "green")
     event((10, 40, 0), "idle", "1", "2026-03-21 10:30:00", "waiting on the review")
     event((10, 45, 0), "done", "1.1", "--fix-rounds", "1")
+    ok("done --at takes the completion's own time", (0, "2026-03-21 11:00:00 done hotfix at 2026-03-21 10:50:00", ""),
+       event((11, 0, 0), "done", "hotfix", "--at", "2026-03-21 10:50:00"))
+    ok("... and folds to that time, not the time it was logged", "2026-03-21 10:50:00",
+       sp.when(sp.fold_times(sp.read_time_log(log)[0]).tasks["hotfix"].done))
     ok("the log only ever grows: every earlier line is still there, unchanged", before, lines()[:len(before)])
     task = sp.fold_times(sp.read_time_log(log)[0]).tasks["1.1"]
     ok("... and folds to what was logged",

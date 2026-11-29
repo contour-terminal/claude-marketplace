@@ -327,7 +327,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/time_log.py" start 2.5 "Wire 
 | A lane or phase named | `group <id> <name>` |
 | A task dispatched | `start <task> <title>` — in the group its id names up to the first dot (`2.5` → `2`), or `--group <id>` |
 | Its first commit or report | `report <task>`; `--at <time>` with the message's time, or `--commit <rev>`, when it arrived before this turn. The first one logged counts |
-| The task complete | `done <task> --fix-rounds <n>` |
+| The task complete | `done <task> --fix-rounds <n>`; `--at <time>` or `--commit <rev>` (a PR's merge commit) when it completed before this turn |
 | A step of a long task begins | `step <task> <step> <title>` |
 | A step's commits | `step-commits <task> <step> <rev>...` — commits or ranges; the log reads their author dates and counts them |
 | A step complete | `step-done <task> <step> --note <what came of it>` |
