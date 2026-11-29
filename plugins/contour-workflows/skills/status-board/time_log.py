@@ -131,7 +131,16 @@ def record_for(args: argparse.Namespace, times: sp.Times, now: datetime.datetime
             raise Refused("--fix-rounds counts rounds; it cannot be negative")
         if args.fix_rounds is not None:
             record["fix_rounds"] = args.fix_rounds
-        return record, f"done {args.task}"
+        at = sp.stamp(args.at) if args.at is not None else None
+        if args.at is not None and at is None:
+            raise Refused(f"'{args.at}' is not YYYY-MM-DD HH:MM:SS")
+        if args.commit is not None:
+            at = max(commit_dates([args.commit], cwd))
+        if at is not None and not task.start <= at <= now:
+            raise Refused(f"{sp.when(at)} is not between task {args.task}'s start and now")
+        if at is not None:
+            record["at"] = sp.when(at)
+        return record, f"done {args.task}" + (f" at {record['at']}" if at is not None else "")
 
     step = task.steps.get(args.step)
     record["step"] = args.step
@@ -174,6 +183,9 @@ def parser() -> argparse.ArgumentParser:
     e = events.add_parser("done", help="a task complete")
     e.add_argument("task")
     e.add_argument("--fix-rounds", type=int, metavar="N", help="the review rounds it took")
+    at = e.add_mutually_exclusive_group()
+    at.add_argument("--at", metavar="TIME", help="when it completed, YYYY-MM-DD HH:MM:SS, for a completion logged late")
+    at.add_argument("--commit", metavar="REV", help="the time of this commit's author date, such as a PR's merge commit")
 
     e = events.add_parser("step", help="a step of a long task begins")
     e.add_argument("task")
