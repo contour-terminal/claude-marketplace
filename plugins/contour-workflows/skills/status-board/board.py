@@ -2387,7 +2387,7 @@ class Invocation:
         return None
 
 
-HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([\w.-]+)\2")
+HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([\w.-]+)\2")
 
 
 def shell_statements(command: str) -> list[str]:
@@ -2409,6 +2409,20 @@ def shell_statements(command: str) -> list[str]:
             i += 2
             continue
         m = HEREDOC.match(command, i) if not quote and c == "<" else None
+        if not quote and command.startswith("$((", i):  # arithmetic: its << is a shift, never a heredoc
+            depth, j = 0, i + 1
+            while j < len(command):
+                depth += {"(": 1, ")": -1}.get(command[j], 0)
+                j += 1
+                if depth == 0:
+                    break
+            cur.append(command[i:j])
+            i = j
+            continue
+        if not quote and command.startswith("<<<", i):  # a here-string: one token, no body to skip
+            cur.append("<<<")
+            i += 3
+            continue
         if quote:
             quote = None if c == quote else quote
             cur.append(c)
@@ -2420,7 +2434,7 @@ def shell_statements(command: str) -> list[str]:
             while i < len(command) and command[i] != "\n":
                 i += 1
             continue
-        elif m and not command.startswith("<<<", i):
+        elif m:
             heredocs.append((m.group(3), m.group(1) == "-"))
             i = m.end()
             continue
@@ -2678,16 +2692,28 @@ def hook_post_artifact(payload: dict, env: dict, now: datetime.datetime, out) ->
         snapshot_file.unlink()
 
 
+def stand_in(env: dict, board_dir: Path) -> str | None:
+    """The session reminded while the page has no owner: the most recently attached one that is not a lane."""
+    if env.get("STATUS_BOARD_BY") == "lane":
+        return None
+    attached = [(v.get("last_seen") or "", k) for k, v in read_json(sessions_path(env), {}).items()
+                if v.get("board_dir") == str(board_dir) and v.get("by") != "lane"]
+    return max(attached)[1] if attached else None
+
+
 def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out) -> None:
-    """prompt and stop: the staleness line, for the page's owner only. Stop blocks the owner on a stale
-    signal, and warns it otherwise; any other attached session, a lane's included, hears nothing."""
+    """prompt and stop: the staleness line, for the page's owner. Stop blocks the owner on a stale signal,
+    and warns it otherwise. A page with no owner (its controller restarted under a new session id) warns
+    the most recently attached session that is not a lane, never blocking, until it publishes and so owns
+    the page. Any other session, every lane's, hears nothing."""
     session = payload.get("session_id")
     board_dir = attached_board(env, session, now)
     if board_dir is None:
         return
     if mode == "stop" and payload.get("stop_hook_active"):
         return
-    if session is None or read_json(board_dir / PUBLISH, {}).get("owner") != session:
+    owner = read_json(board_dir / PUBLISH, {}).get("owner")
+    if session is None or (session != owner and (owner or session != stand_in(env, board_dir))):
         return
     b = load(board_dir)
     sigs = signals(board_dir, b, now, with_git=(mode != "stop"))
@@ -2696,7 +2722,7 @@ def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out)
     line = check_line(board_dir, sigs, b)
     if mode == "prompt":
         out(line)
-    elif any(s.severity == "stale" for s in sigs):
+    elif session == owner and any(s.severity == "stale" for s in sigs):
         out(json.dumps({"decision": "block", "reason": line}))
     else:
         out(json.dumps({"systemMessage": line}))

@@ -851,7 +851,7 @@ class Importer:
         title = pr.get("title", "")
         hinted = self.status_prs.get(key, ("", ""))[0]
         phases = [p for p in self.board.phases.values()
-                  if p.pr == key or p.id == hinted or (p.branch and p.branch == pr.get("headRefName"))]
+                  if p.pr == key or p.id == hinted or p.id == self.landing_prs.get(key) or (p.branch and p.branch == pr.get("headRefName"))]
         if not phases:
             for m in PR_PHASE.finditer(title):
                 pid = self.resolve_phase(f"P{(m.group(1) or m.group(2))}")

@@ -103,8 +103,8 @@ icon `checklist`. The PostToolUse hook records the publish — there is no ackno
 | `PostToolUse` Bash | a command that *runs* `board.py` (not one that merely names it; `$B …` and `env`/`time` prefixes count) attaches the session to its board (24 h) |
 | `PreToolUse` Artifact | publishing the out path snapshots the hash the page carries at that moment |
 | `PostToolUse` Artifact | records that snapshot (and the URL on a first publish); the publisher becomes the page's **owner** — never a lane session (`STATUS_BOARD_BY=lane`), and an interrupted one records nothing |
-| `UserPromptSubmit` | the owner only: one line before the owner's message when the page lags or the run went quiet |
-| `Stop` | **blocks the end of the owner's turn** with unpublished events or a moved ledger, naming the command (a `systemMessage` when it only lags); any other attached session, a lane's too, hears nothing |
+| `UserPromptSubmit` | the owner only: one line before the owner's message when the page lags or the run went quiet. A page with no owner (its controller restarted under a new session id) gives the line to the most recently attached session that is not a lane, until it publishes and so owns the page |
+| `Stop` | **blocks the end of the owner's turn** with unpublished events or a moved ledger, naming the command (a `systemMessage` when it only lags); with no owner, that most recent non-lane session gets the `systemMessage`, never a block; any other attached session, a lane's too, hears nothing |
 
 A hook is silent when the board is current, and in any session not attached. It fails open: no
 `python3`, no script, a busy lock (it never waits; it skips the write and warns once) or any error

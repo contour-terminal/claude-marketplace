@@ -1092,6 +1092,15 @@ try:
     ok("P13: its own landing PR (core-cpp#105) lands it at its mergedAt, once, and no STATUS.md '≈ today' landing",
        [("2026-11-27 23:33:00", "gh", "core-cpp#105")],
        [(e["at"], e.get("prov"), e["data"].get("pr")) for e in imp.events if e["type"] == "phase.land"])
+    imp = importer.Importer(bd.Context(tmp, tmp, NOW, None, False, None, "migrate", {}, print, print),
+                            log_of(p13_rows + [("phase.set", "P13", {"pr": "core-cpp#90"}, "2026-11-26 08:00:00")]),
+                            types.SimpleNamespace(gh="contour-terminal/core-cpp", status=str(status_p13)),
+                            lambda argv: [pr105] if argv[:2] == ["pr", "list"] else {"body": "", "commits": []})
+    imp.import_status()
+    imp.import_gh()
+    imp.status_landings()
+    ok("... also when phase.pr holds an earlier PR from another branch", [("2026-11-27 23:33:00", "gh", "core-cpp#105")],
+       [(e["at"], e.get("prov"), e["data"].get("pr")) for e in imp.events if e["type"] == "phase.land"])
 
     # lanes.toml
     lanes = importer.parse_toml('[P13]\nrepo = "core-cpp"  # gh key\nbranch = "feature/x"\nledgers = ["a", "b"]\n[P5]\nlanding_pr = "isoline#32"\n')
@@ -1207,7 +1216,9 @@ try:
             ("unclosed", f"{skill_b}\necho it's\n$B --board {r1} status"),
             ("timeout", f"{skill_b}\ntimeout -k 5 600 $B --board {r1} status"),
             ("if", f"{skill_b}\nif $B --board {r1} check; then echo ok; fi"),
-            ("do", f"{skill_b}\nfor n in 1 2; do $B --board {r1} note P1 $n; done")):
+            ("do", f"{skill_b}\nfor n in 1 2; do $B --board {r1} note P1 $n; done"),
+            ("herestring", f"{skill_b}\nread x <<< hi\n$B --board {r1} status"),
+            ("arithmetic", f"{skill_b}\necho $((1<<4))\n$B --board {r1} status")):
         rhook("post-bash", {"session_id": session, "cwd": "/", "tool_input": {"command": command}})
         ok(f"post-bash attaches through a statement that does not lex, and after timeout/if/do: {session}",
            str(r1), attached().get(session, {}).get("board_dir"))
@@ -1231,6 +1242,29 @@ try:
     ok("stop: any other attached session, a lane's too, hears nothing", ("", ""), (other_stop, lane_stop))
     ok("prompt: only the owner is nagged", (True, ""),
        (bool(rhook("prompt", {"session_id": "ctl"})), rhook("prompt", {"session_id": "rev"})))
+
+    # A page with no owner (a controller restarted under a new session id) reminds the most recently
+    # attached non-lane session, warning, never blocking, until it publishes; lanes and older ones hear nothing.
+    rn = fresh("rn")
+    page_n = tmp / "review" / "rn.html"
+    run(["--board", str(rn), "render", "--out", str(page_n)], rclock, renv)
+    for session, prefix in (("old-ctl", ""), ("new-ctl", ""), ("lane-n", "STATUS_BOARD_BY=lane ")):
+        rclock.tick()
+        rhook("post-bash", {"session_id": session, "cwd": "/", "tool_input": {
+            "command": f"{prefix}python3 {board_py} --board {rn} note P1 from {session}"}})
+    rclock.tick()
+    run(["--board", str(rn), "note", "P1", "unpublished"], rclock, renv)
+    stops = {k: rhook("stop", {"session_id": k, "cwd": "/"}) for k in ("old-ctl", "new-ctl", "lane-n")}
+    ok("no owner: the latest non-lane session is warned at Stop, not blocked; lanes and older sessions hear nothing",
+       ("", True, False, ""), (stops["old-ctl"], "systemMessage" in json.loads(stops["new-ctl"] or "{}"),
+                               "decision" in json.loads(stops["new-ctl"] or "{}"), stops["lane-n"]))
+    ok("no owner: ... and gets the prompt line", (True, ""),
+       (bool(rhook("prompt", {"session_id": "new-ctl"})), rhook("prompt", {"session_id": "lane-n"})))
+    rhook("post-artifact", {"session_id": "new-ctl", "cwd": "/", "tool_input": {"file_path": str(page_n)}})
+    rclock.tick()
+    run(["--board", str(rn), "note", "P1", "after its publish"], rclock, renv)
+    ok("no owner: once it publishes it owns the page, and a stale page blocks it", "block",
+       json.loads(rhook("stop", {"session_id": "new-ctl", "cwd": "/"}) or "{}").get("decision"))
 
     # 3. Crash-safe append: a torn last line is repaired under the lock, and short writes loop.
     r3 = fresh("r3")
