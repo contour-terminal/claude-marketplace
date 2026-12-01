@@ -66,7 +66,8 @@ $B phase set P5 --pr isoline#32 --eta "2026-12-01 18:00:00" --ledger <worktree>/
   prints the `publish:` line.
 - A refusal is one line and exit 1, and nothing is written. Read it; do not retry blindly.
 - **Lane sessions** (other worktrees) run with `STATUS_BOARD_BY=lane` and may only `note` and
-  `block`; the controller logs everything else.
+  `block`; the controller runs everything else that writes (`undo`, `sync`, `import`, `published`,
+  `render --out` and `attach --out` included).
 
 ## Blockers clear themselves
 
@@ -99,12 +100,15 @@ icon `checklist`. The PostToolUse hook records the publish — there is no ackno
 
 | Hook | What it does |
 |---|---|
-| `PostToolUse` Bash | the first `board.py` command attaches the session to its board (24 h) |
-| `PostToolUse` Artifact | publishing the out path records the page's hash, and the URL on a first publish |
-| `UserPromptSubmit` | before the owner's message: one line when the page lags or the run went quiet |
-| `Stop` | **blocks the end of a turn** with unpublished events or a moved ledger, naming the command |
+| `PostToolUse` Bash | a command that *runs* `board.py` (not one that merely names it) attaches the session to its board (24 h); `render` makes it the page's **owner** |
+| `PreToolUse` Artifact | publishing the out path snapshots the hash the page carries at that moment |
+| `PostToolUse` Artifact | records that snapshot (and the URL on a first publish); the publisher owns the page |
+| `UserPromptSubmit` | the owner only: one line before the owner's message when the page lags or the run went quiet |
+| `Stop` | **blocks the end of the owner's turn** with unpublished events or a moved ledger, naming the command; another attached session gets at most a `systemMessage` |
 
-A hook is silent when the board is current, and in any session not attached. Signals: S1
+A hook is silent when the board is current, and in any session not attached. It fails open: no
+`python3`, no script, a busy lock (it never waits; it skips the write and warns once) or any error
+is a silent exit 0. Signals: S1
 unpublished, S2 ledger drift, S3 no event for 90 min while phases run (4 h at night,
 `set --silence 90m --night 22:30-08:00=4h`), S4 an overdue ETA, S5 a task with no event for 8 h,
 S6 a branch that moved after its phase's last event, S7 the tool marked missing.
@@ -115,7 +119,8 @@ Every stall check is `$B sync && $B check` — empty output means the board is c
 only the new lines of each phase's ledger (`Task N: complete`, `dispatched`, `DONE`, with or without
 a time stamp) and asks `gh` about every open landing PR and every `pr:`/`ci:` target; a merged
 landing PR lands its phase at `mergedAt`. It is idempotent, and lists every ledger line it could not
-use with file and line. `$B status` prints six lines; `$B graph [P7]` what waits on what.
+use with file and line. `$B status` prints six lines; `$B graph [P7]` what waits on what. The page
+keeps the latest 25 decisions; `$B log --type decide --tail N` reads the rest.
 
 ## Import: a board started late is still complete
 

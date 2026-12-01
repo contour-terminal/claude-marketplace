@@ -140,8 +140,9 @@ def parse_toml(text: str) -> dict:
 
 
 class Importer:
-    def __init__(self, ctx: bd.Context, log: bd.Log, args) -> None:
+    def __init__(self, ctx: bd.Context, log: bd.Log, args, gh=bd.gh_json) -> None:
         self.ctx = ctx
+        self.gh = gh  # gh_json, or the answers fetched before the lock was taken
         self.args = args
         self.log = log
         self.events: list[dict] = []
@@ -158,7 +159,8 @@ class Importer:
         self.side_rows: set[str] = set()  # side lanes a STATUS.md row has been matched to
         self.status_prs: dict[str, tuple[str, str]] = {}  # PR key → (phase, src) a STATUS.md row names
         self.prs_seen: set[str] = set()  # PRs GitHub reported, matched to a phase
-        self.board = bd.fold(log)
+        self.board = bd.fold(log, close=False)
+        self.ledger_reads: dict[str, dict] = {}  # ledger → what this import read of it, for sync.json
 
     # ------------------------------------------------------------------ plumbing
 
@@ -175,7 +177,7 @@ class Importer:
         for event in self.ordered():
             seq += 1
             numbered.append({**event, "seq": seq})
-        self.board = bd.fold(bd.Log(self.log.events + numbered, self.log.hash, []))
+        self.board = bd.fold(bd.Log(self.log.events + numbered, self.log.hash, []), close=False)
         return self.board
 
     def ordered(self) -> list[dict]:
@@ -491,7 +493,11 @@ class Importer:
         phase = self.board.phases[pid]
         plan_key = Path(phase.plans[0]).name if phase.plans else pid
         order = [self.board.tasks[r].id for r in phase.tasks if self.board.tasks[r].in_plan]
-        raw = read_lines(path)
+        stat = path.stat()
+        data = path.read_bytes()
+        # sync goes on from what was read here: a line appended while the import runs is the next sync's
+        self.ledger_reads[str(path)] = {"size": data.rfind(b"\n") + 1, "bytes": len(data), "mtime": stat.st_mtime}
+        raw = data.decode("utf-8", "replace").splitlines()
         entries = bd.read_ledger(order, list(enumerate(raw, 1)))
         parsed = [entry.line for entry in entries]
         mtime = mtime_of(path)
@@ -818,7 +824,7 @@ class Importer:
         self.refold()
         for slug in repos:
             key_repo = slug.split("/", 1)[1]
-            data = bd.gh_json(["pr", "list", "-R", slug, "--state", "all", "--limit", "500", "--json",
+            data = self.gh(["pr", "list", "-R", slug, "--state", "all", "--limit", "500", "--json",
                                "number,title,headRefName,createdAt,mergedAt,mergeCommit,state"])
             if not isinstance(data, list):
                 self.gap(None, f"gh: cannot list the PRs of {slug}")
@@ -906,7 +912,7 @@ class Importer:
         started = any(self.board.tasks[f"{phase.id}.{i}"].start or self.board.tasks[f"{phase.id}.{i}"].end for i in order)
         if not contained and not units and not started:
             return None, ""  # nothing says the phase had begun: the PR is its landing
-        view = bd.gh_json(["pr", "view", str(number), "-R", slug, "--json", "body,commits"])
+        view = self.gh(["pr", "view", str(number), "-R", slug, "--json", "body,commits"])
         view = view if isinstance(view, dict) else {}
         if not PR_PARTIAL.search(pr.get("title", "")):
             # the body's summary, by its first name only: what follows cites other units and tasks
@@ -1011,6 +1017,7 @@ class Importer:
         self.refold()
 
     def report(self, before: bd.Board) -> list[str]:
+        bd.close_landed(self.board)
         b = bd.derive(self.board, self.ctx.now)
         bd.derive(before, self.ctx.now)
         lines = []
@@ -1061,23 +1068,28 @@ def run(ctx: bd.Context, args) -> int:
             bd.append(ctx.board_dir, log, [bd.envelope("import.ack", str(args.ack), {}, ctx.now, by=ctx.by)])
         ctx.out(f"import gap {args.ack} dismissed")
         return 0
+    # GitHub first, with no lock held: a dry pass asks gh and keeps the answers. Under the lock the import
+    # runs again from the current log against those answers only, so its dedupe sees every newer event.
+    answers: dict[tuple, object] = {}
+
+    def ask(argv: list[str]) -> object:
+        if tuple(argv) not in answers:
+            answers[tuple(argv)] = bd.gh_json(argv)
+        return answers[tuple(argv)]
+
+    if args.gh:
+        Importer(ctx, bd.read_log(ctx.board_dir), args, ask).run()
     with bd.locked(ctx.board_dir):
         log = bd.read_log(ctx.board_dir)
         before = bd.fold(log)
-        importer = Importer(ctx, log, args)
+        importer = Importer(ctx, log, args, lambda argv: answers.get(tuple(argv)))
         importer.run()
         events = importer.ordered()
         if not args.dry_run:
-            bd.append(ctx.board_dir, log, events)
-            # the import read every ledger whole: sync starts after it, and S2 stays quiet
+            events = bd.append(ctx.board_dir, log, events)
+            # sync goes on from what the import read of each ledger, so S2 stays quiet
             state = bd.read_json(ctx.board_dir / bd.SYNC, {})
-            seen = state.setdefault("ledgers", {})
-            for phase in importer.board.phases.values():
-                for ledger in phase.ledgers:
-                    path = Path(ledger).expanduser()
-                    if path.is_file():
-                        raw = path.read_bytes()
-                        seen[str(path)] = {"size": raw.rfind(b"\n") + 1, "bytes": len(raw), "mtime": path.stat().st_mtime}
+            state.setdefault("ledgers", {}).update(importer.ledger_reads)
             bd.write_json(ctx.board_dir / bd.SYNC, state)
             # a 1.x board's files are kept beside the store it became; nothing is deleted
             for source in (args.status, args.times):

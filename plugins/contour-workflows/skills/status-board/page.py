@@ -136,8 +136,7 @@ details[open].landed-group > summary h3::before, .phase[open] > summary .nm::bef
 .kv div { display:flex; gap:6px; } .kv dt { color:var(--muted); } .kv dd { margin:0; font-weight:600; font-variant-numeric:tabular-nums; }
 ol.tasks { list-style:none; margin:0; padding:0; display:grid; gap:2px; }
 ol.tasks li { display:grid; grid-template-columns:3.2rem minmax(0,1fr) auto; gap:.6rem; padding:5px 4px; border-radius:6px; align-items:baseline; }
-ol.tasks li.earlier { display:block; padding:0; }
-ol.tasks li.earlier > details > summary { cursor:pointer; font-size:.85rem; color:var(--done); padding:5px 4px; }
+ol.tasks li.earlier { display:block; font-size:.85rem; color:var(--done); padding:5px 4px; }
 ol.tasks li.running { background:var(--running-bg); } ol.tasks li.blocked { background:var(--blocked-bg); }
 ol.tasks li:target { outline:2px solid var(--accent); }
 .tn { font-family:var(--font-mono); font-size:.8rem; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -196,6 +195,7 @@ ul.entries time { font-family:var(--font-mono); font-size:.76rem; color:var(--mu
 .more { font-size:.85rem; color:var(--muted); margin-top:6px; }
 .more > summary { cursor:pointer; }
 .more > ul { margin-top:6px; }
+.more-note { margin-top:6px; }
 .fid { font-family:var(--font-mono); font-size:.76rem; color:var(--accent); }
 footer { font-size:.78rem; color:var(--muted); border-top:1px solid var(--rule); padding-top:10px; display:grid; gap:4px; }
 footer p { margin:0; }
@@ -255,10 +255,10 @@ GROUPS = (("running", "Running", ("running",)), ("blocked", "Blocked", ("blocked
 MARKS = {"done": "✓", "running": "●", "blocked": "■", "ready": "○", "queued": "○", "dropped": "✕"}
 METER_CELLS = {"running": "r", "blocked": "b", "ready": "y"}
 METER_ORDER = {"d": 0, "r": 1, "b": 2, "y": 3}
-KEEP_DECISIONS = 5
+# The page budget (150 KB for a whole run) is kept by what is left out, not by trimming text:
+KEEP_DECISIONS = 5     # decisions shown open; the rest up to PAGE_DECISIONS fold behind "show more"
+PAGE_DECISIONS = 25    # decisions on the page at all; older ones are counted and left to `board.py log`
 KEEP_NOTES = 4
-EARLIER_AFTER = 3  # done tasks beyond this fold behind "N earlier · show all"
-TICK_DAYS = 1
 
 e = html.escape
 
@@ -456,14 +456,23 @@ def steps_html(task: bd.Task, now: datetime.datetime) -> str:
     return f'<ol class="steps">{"".join(items)}</ol>'
 
 
-def task_li(b: bd.Board, task: bd.Task, now: datetime.datetime) -> str:
+def blocked_by(b: bd.Board, task: bd.Task) -> tuple:
+    """What holds an unstarted blocked task: the key a run of such tasks shares (a need holds them all)."""
+    own = b.live_on.get(task.ref, [])
+    return tuple(bl.id for bl in own) if task.state == "blocked" and own and task.start is None else ()
+
+
+def task_li(b: bd.Board, task: bd.Task, now: datetime.datetime, held: int = 1) -> str:
+    """One open task. `held`: how many tasks from this one on share its blocker; 0 for a task whose
+    blocker the row above already named (the note is said once per run, not once per task)."""
     extra = ' <span class="tag">extra · not in N/M</span>' if task.extra else ""
     detail = ""
     own = b.live_on.get(task.ref, [])
-    if task.state == "blocked" and own:
+    if task.state == "blocked" and own and held:
         bl = own[0]
+        also = f" · holds the next {held - 1} too" if held > 1 else ""
         detail = (f'<span class="tnote">on {blocker_html(b, own)} — {e(bl.what)} · since {e(short(bl.since, now))}'
-                  f'{" (clock stopped)" if task.start else ""}</span>')
+                  f'{" (clock stopped)" if task.start else ""}{also}</span>')
     if task.state == "running":
         detail = steps_html(task, now)
     number = task.id if not task.extra else "+"
@@ -471,18 +480,38 @@ def task_li(b: bd.Board, task: bd.Task, now: datetime.datetime) -> str:
             f'<span class="tt">{e(task.title or task.id)}{extra}{detail}</span><span class="tr">{e(task_right(b, task, now))}</span></li>')
 
 
+def linked_anchors(b: bd.Board) -> set[str]:
+    """The task anchors a blocker phrase links to: a task left off the page keeps its anchor if linked."""
+    return {link for link in (bd.target_phrase(bl.target)[1] for bl in b.all_blockers) if link}
+
+
+def kept_anchors(b: bd.Board, tasks: list[bd.Task]) -> str:
+    linked = linked_anchors(b)
+    return "".join(f'<span id="{bd.anchor(t.ref)}"></span>' for t in tasks if bd.anchor(t.ref) in linked)
+
+
 def tasks_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
+    """The open tasks in full; done and dropped ones only as a count."""
     tasks = [b.tasks[r] for r in phase.tasks]
     if not tasks:
         return ""
-    done = [t for t in tasks if t.state in ("done", "dropped")]
+    closed = [t for t in tasks if t.state in ("done", "dropped")]
     rest = [t for t in tasks if t.state not in ("done", "dropped")]
     head = ""
-    if len(done) > EARLIER_AFTER:
-        head = (f'<li class="earlier"><details><summary>✓ {len(done)} done · show all</summary>'
-                f'<ol class="tasks">{"".join(task_li(b, t, now) for t in done)}</ol></details></li>')
-        done = []
-    return f'<ol class="tasks">{head}{"".join(task_li(b, t, now) for t in done + rest)}</ol>'
+    if closed:
+        done = sum(1 for t in closed if t.state == "done")
+        dropped = f" · ✕ {len(closed) - done} dropped" if len(closed) > done else ""
+        head = f'<li class="earlier">✓ {done} done{dropped}{kept_anchors(b, closed)}</li>'
+    items, i = [], 0
+    while i < len(rest):
+        key = blocked_by(b, rest[i])
+        run = 1
+        while key and i + run < len(rest) and blocked_by(b, rest[i + run]) == key:
+            run += 1
+        items.append(task_li(b, rest[i], now, run))
+        items += [task_li(b, t, now, 0) for t in rest[i + 1:i + run]]
+        i += run
+    return f'<ol class="tasks">{head}{"".join(items)}</ol>'
 
 
 def strip_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
@@ -529,6 +558,7 @@ def notes_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
 
 
 def body(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
+    """A phase's detail. A landed or dropped phase is history: its totals only, no task list and no strip."""
     idle = sum((i.until - i.since).total_seconds() for i in phase.idles)
     fixes = sum(b.tasks[r].fix_rounds for r in phase.tasks)
     kv = [("Active", bd.short_hours(phase.active)), ("Agent-hours", bd.short_hours(phase.agent))]
@@ -536,9 +566,17 @@ def body(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
         kv.append(("Idle", bd.short_hours(idle)))
     if fixes:
         kv.append(("Fix rounds", str(fixes)))
+    closed = phase.landed is not None or phase.dropped is not None
+    if closed:
+        done, total = bd.counts(b, phase)
+        kv.insert(0, ("Tasks", f"{done}/{total}"))
+        if phase.landed:
+            kv.append(("Landed", short(phase.landed.at, now)))
     kv_html = "".join(f"<div><dt>{e(k)}</dt><dd>{e(v)}</dd></div>" for k, v in kv)
-    if phase.branch:
+    if phase.branch and not closed:
         kv_html += f"<div><dt>Branch</dt><dd><code>{e(phase.branch)}</code></dd></div>"
+    if closed:
+        return f'<div class="pbody"><dl class="kv">{kv_html}</dl>{kept_anchors(b, [b.tasks[r] for r in phase.tasks])}</div>'
     goal = f'<p class="goal">{e(phase.goal)}</p>' if phase.goal else ""
     return (f'<div class="pbody">{goal}{chips(b, phase)}<dl class="kv">{kv_html}</dl>'
             f'{tasks_html(b, phase, now)}{strip_html(b, phase, now)}{notes_html(b, phase, now)}</div>')
@@ -701,9 +739,12 @@ def decisions(b: bd.Board, now: datetime.datetime) -> str:
         return f'<li><time>{mark}{e(d.at.strftime("%m-%d %H:%M"))}</time><span><span class="by">{e(d.by)}</span>{e(d.text)}{phase}</span></li>'
 
     head = entries([li(d) for d in items[:KEEP_DECISIONS]])
-    rest = items[KEEP_DECISIONS:]
-    more = (f'<details class="more" id="decisions-more"><summary>{len(rest)} earlier · show all</summary>'
-            f'{entries([li(d) for d in rest])}</details>') if rest else ""
+    rest = items[KEEP_DECISIONS:PAGE_DECISIONS]
+    older = len(items) - PAGE_DECISIONS
+    left_out = (f'<p class="more-note">{older} earlier decision{"s are" if older != 1 else " is"} in the store: '
+                f'<code>board.py log --type decide --tail {len(items)}</code></p>') if older > 0 else ""
+    more = (f'<details class="more" id="decisions-more"><summary>{len(rest)} more · show</summary>'
+            f'{entries([li(d) for d in rest])}{left_out}</details>') if rest else ""
     return (f'<details class="fold" id="decisions" open><summary><h2>Decisions</h2><span class="fs">{len(items)} · newest '
             f'{e(items[0].at.strftime("%m-%d %H:%M"))}</span></summary><div class="fold-body">{head}{more}</div></details>')
 

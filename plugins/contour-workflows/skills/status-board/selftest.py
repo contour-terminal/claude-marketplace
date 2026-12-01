@@ -275,6 +275,36 @@ for text, expected in LEDGER_LINES:
     ok(f"ledger line: {text[:40]}", expected, (line.task, line.verb, bd.when(line.at) or None, bd.fix_rounds_in(line.rest)))
 ok("a minute-only stamp is an estimate", "estimate", bd.parse_ledger_line(1, "2026-11-27 19:56: Task 1 DONE x").prov)
 
+# A step outside the plan opens with "Title: dispatched" and may close with "Title done →" (no colon).
+entries = bd.read_ledger([], [(1, "Rebase: dispatched to the T1 agent — onto P4 7b7280e, keep only 77bbf72"),
+                              (2, "Rebase done → 3e9be4e (on P4 7b7280e + the Compiled row); asan 289/289"),
+                              (3, "Everything done → no step of that name was opened")])
+ok("ledger: 'Rebase: dispatched' then 'Rebase done →' open and close one step; an unopened 'done' is nothing",
+   [("step-rebase", "start"), ("step-rebase", "done"), (None, None)], [(x.task, x.verb) for x in entries])
+
+# derive is pure: a landed phase's tasks close in the fold, before any blocker on them is judged.
+rows = BASE + [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
+               ("block", "P2.1", {"id": "B1", "on": "P1.2", "what": "needs P1.2"}, "2026-12-01 09:10:00"),
+               ("phase.land", "P1", {}, "2026-12-01 10:00:00")]
+b = bd.fold(log_of(rows))
+ok("the fold closes a landed phase's tasks (P1.2 ends at the land)", t("2026-12-01 10:00:00"), b.tasks["P1.2"].end.at if b.tasks["P1.2"].end else None)
+first = (bd.derive(b, NOW).tasks["P2.1"].state, b.blockers["B1"].cleared)
+second = (bd.derive(b, NOW).tasks["P2.1"].state, b.blockers["B1"].cleared)
+ok("block P2.1 on P1.2, land P1: the blocker clears at the land on the first derive", ("ready", t("2026-12-01 10:00:00")), first)
+ok("... and derive gives the same answer again", first, second)
+
+# Code quality: no dead tables; one table drives every target kind; step kinds come from STEP_KINDS.
+import inspect  # noqa: E402
+ok("unused PHASE_STATES, TASK_STATES and TICK_DAYS are gone", [False, False, False],
+   [hasattr(bd, "PHASE_STATES"), hasattr(bd, "TASK_STATES"), hasattr(page, "TICK_DAYS")])
+ok("step_kind reads STEP_KINDS", True, "STEP_KINDS" in inspect.getsource(bd.step_kind))
+ok("one table of target kinds", {"phase", "task", "pr", "ci", "owner", "ext"}, set(getattr(bd, "TARGET_KINDS", {})))
+ok("parse_target, satisfied_at, target_exists and gh_wanted read it, with no per-kind branch",
+   [(True, False)] * 4,
+   [("TARGET_KINDS" in inspect.getsource(f), 'kind == "' in inspect.getsource(f))
+    for f in (bd.parse_target, bd.satisfied_at, bd.target_exists, getattr(bd, "gh_wanted", bd.parse_target))])
+ok("every step kind maps to itself", list(bd.STEP_KINDS), [bd.step_kind(k) for k in bd.STEP_KINDS])
+
 def check_page(html_text: str, label: str, hash_value: str, anchors: tuple = ()):
     """What every rendered page must be: balanced, self-contained, anchored, themed."""
     class Parser(HTMLParser):
@@ -342,6 +372,86 @@ def check_page(html_text: str, label: str, hash_value: str, anchors: tuple = ())
     has(f"{label}: folds are remembered, storage guarded", "try { localStorage.setItem", html_text)
 
     return parser
+
+
+# =================================================================================================
+# A board of live size (synthetic): the page budget holds for a whole run, not just the fixture
+# =================================================================================================
+
+
+def synthetic_rows() -> tuple[list[tuple], datetime.datetime]:
+    """About 4,000 events, 375 decisions and 25 phases (20 landed, 5 running): the size of the live run."""
+    rows: list[tuple] = []
+    clock = [t("2026-11-01 08:00:00")]
+
+    def at(minutes: int = 3) -> str:
+        clock[0] += datetime.timedelta(minutes=minutes)
+        return bd.when(clock[0])
+
+    rows.append(("board.init", None, {"title": "Synthetic run", "name": "synthetic"}, at()))
+    for p in range(1, 26):
+        needs = [f"P{p - 1}"] if p > 1 and p % 3 == 0 else []
+        rows.append(("phase.add", f"P{p}", {"name": f"Phase {p}: a name of an ordinary length", "needs": needs,
+                                            "goal": "What this phase delivers, in one sentence of a plan's usual length."}, at(0)))
+        rows.append(("plan.import", f"P{p}", {"path": f"p{p}.md", "tasks": [
+            [str(n), f"Task {n} of phase {p}, titled the way a plan titles its tasks"] for n in range(1, 17)]}, at(0)))
+    decided = 0
+    for p in range(1, 26):
+        landed = p <= 20
+        for n in range(1, 17 if landed else 9):
+            ref = f"P{p}.{n}"
+            rows.append(("task.start", ref, {}, at()))
+            rows.append(("task.step", ref, {"step": "implement", "title": "Implement", "kind": "implement"}, at()))
+            rows.append(("task.step-done", ref, {"step": "implement"}, at(20)))
+            rows.append(("task.report", ref, {}, at()))
+            rows.append(("task.step", ref, {"step": "review", "title": "Review", "kind": "review"}, at()))
+            rows.append(("task.step-done", ref, {"step": "review", "note": "spec PASS, quality PASS"}, at(15)))
+            rows.append(("task.done", ref, {"note": "review clean after 1 fix round"}, at()))
+            if n % 3 == 0:
+                rows.append(("note", f"P{p}", {"text": f"Task {n} merged into the lane; gates green on every preset."}, at()))
+            if decided < 375 and n % 2 == 0:
+                for _ in range(2 if decided < 300 else 1):
+                    decided += 1
+                    rows.append(("decide", None, {"text": f"Ruling {decided}: keep the table the single source; "
+                                                          "a sixth case is a row, never a branch.",
+                                                  "by": "ruling", "phase": f"P{p}"}, at()))
+        if landed:
+            rows.append(("phase.land", f"P{p}", {"pr": f"isoline#{p}"}, at()))
+    while decided < 375:
+        decided += 1
+        rows.append(("decide", None, {"text": f"Ruling {decided}: late.", "by": "owner"}, at()))
+    for n in range(1, 21):
+        rows.append(("followup.add", None, {"id": f"F{n}", "text": f"Follow-up {n}: a later improvement."}, at()))
+    while len(rows) < 4000:
+        rows.append(("note", "P23", {"text": "Gates running; nothing to report yet."}, at(1)))
+    return rows, clock[0] + datetime.timedelta(minutes=10)
+
+
+SYNTHETIC, SYNTHETIC_NOW = synthetic_rows()
+synthetic = bd.fold(log_of(SYNTHETIC))
+synthetic_html = page.render(synthetic, SYNTHETIC_NOW)
+size = len(synthetic_html.encode())
+ok("synthetic board of live size: about 4,000 events, 375 decisions, 25 phases", (True, 375, 25),
+   (3900 <= len(SYNTHETIC) <= 4100, len(synthetic.decisions), len(synthetic.phases)))
+ok(f"synthetic page {size // 1024} KB is within the {PAGE_BUDGET // 1024} KB budget", True, size <= PAGE_BUDGET)
+check_page(synthetic_html, "synthetic page", synthetic.hash, ("p1", "p25", "decisions"))
+decisions_html = synthetic_html[synthetic_html.find('id="decisions"'):synthetic_html.find('id="followups"')]
+ok("the page holds the latest 25 decisions, no more", 25, decisions_html.count("<li><time>"))
+has("... and counts the rest, with where to read them", "350 earlier decisions", decisions_html)
+
+
+def phase_html(html_text: str, pid: str) -> str:
+    start = html_text.find(f'id="{bd.anchor(pid)}"')
+    end = html_text.find('<details class="phase', start + 1)
+    return html_text[start:end if end > 0 else len(html_text)]
+
+
+p1_html = phase_html(synthetic_html, "P1")
+ok("a landed phase: no task list and no strip, only the row and its totals", (False, False, True),
+   ('class="tasks"' in p1_html, 'class="strip"' in p1_html, "Tasks</dt><dd>16/16" in p1_html))
+p21_html = phase_html(synthetic_html, "P21")
+ok("a running phase: its done tasks collapse to a count", (True, False),
+   ("✓ 8 done" in p21_html, 'id="p21-t1"' in p21_html))
 
 
 # =================================================================================================
@@ -520,7 +630,7 @@ try:
     has("an event auto-renders and names the publish", "publish: " + str(out_page) + " → https://claude.ai/artifact/AbC123", out)
     has("the auto-rendered page holds the new note", "auto-rendered", out_page.read_text(encoding="utf-8"))
 
-    check_page(out_page.read_text(encoding="utf-8"), "CLI page", bd.read_log(store).hash, ("p7", "p7-t1", "p5", "p7-t3"))
+    check_page(out_page.read_text(encoding="utf-8"), "CLI page", bd.read_log(store).hash, ("p7", "p5", "p7-t3"))
 
     # =============================================================================================
     # Hooks (design §7): recorded stdin JSON per mode
@@ -534,7 +644,7 @@ try:
     ok("post-bash: a command without board.py is ignored", (0, ""),
        hook("post-bash", {"session_id": "s1", "cwd": R, "tool_input": {"command": "ls"}}))
     ok("... and attaches nothing", {}, bd.read_json(tmp / "state" / "sessions.json", {}))
-    hook("post-bash", {"session_id": "s1", "cwd": "/", "tool_input": {"command": f"python3 board.py -C {R} note P7 x"}})
+    hook("post-bash", {"session_id": "s1", "cwd": "/", "tool_input": {"command": f"python3 board.py -C {R} render"}})
     ok("post-bash: board.py -C attaches the session", str(store), bd.read_json(tmp / "state" / "sessions.json", {}).get("s1", {}).get("board_dir"))
     hook("post-bash", {"session_id": "s2", "cwd": "/", "tool_input": {"command": f"STATUS_BOARD={store} python3 board.py note P7 x"}})
     ok("post-bash: STATUS_BOARD= in the command attaches", str(store), bd.read_json(tmp / "state" / "sessions.json", {}).get("s2", {}).get("board_dir"))
@@ -626,8 +736,13 @@ try:
     fixed = t("2026-12-01 16:00:00").timestamp()
     for path in acc.rglob("*"):
         os.utime(path, (fixed, fixed))
+    probe = tmp / "lockprobe.py"
+    probe.write_text("import fcntl, os, sys\nfd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\ntry:\n"
+                     "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('free')\nexcept OSError:\n"
+                     "    print('held')\n", encoding="utf-8")
+    os.environ.update(PROBE=str(probe), PROBE_PYTHON=sys.executable)
     (fake / "gh").write_text(
-        "#!/bin/sh\ncase \"$1 $2\" in\n"
+        "#!/bin/sh\n[ -n \"$LOCKFILE\" ] && \"$PROBE_PYTHON\" \"$PROBE\" \"$LOCKFILE\" >> \"$PROBE_LOG\"\ncase \"$1 $2\" in\n"
         f"  \"pr list\") cat {acc}/gh/pr-list-isoline.json ;;\n"
         f"  \"pr view\") cat {acc}/gh/pr-view-$3.json ;;\n  *) exit 1 ;;\nesac\n", encoding="utf-8")
     # Two lanes are git worktrees, as on the real machine: P17a's names the branch PR isoline#12 came
@@ -651,10 +766,17 @@ try:
                    "--discover", str(acc / "projects"), "--status", str(acc / "STATUS.md"),
                    "--times", str(acc / "times.jsonl"), "--gh", "contour-terminal/isoline"]
     istore = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=irepo)) / "status-board" / "isoline"
+    files_before = sorted(p.name for p in istore.iterdir())
     rc, dry, err = run(import_argv + ["--dry-run"], iclock, ienv)
-    ok("import --dry-run writes nothing", (0, 1), (rc, bd.read_log(istore).seq))
+    ok("import --dry-run writes nothing", (0, 1, files_before), (rc, bd.read_log(istore).seq, sorted(p.name for p in istore.iterdir())))
+    if os.name == "posix":
+        os.environ.update(LOCKFILE=str(istore / "events.lock"), PROBE_LOG=str(tmp / "probe-import.log"))
     rc, report, err = run(import_argv, iclock, ienv)
+    os.environ.pop("LOCKFILE", None)
     ok("import exits 0", (0, ""), (rc, err))
+    if os.name == "posix":
+        probes = (tmp / "probe-import.log").read_text(encoding="utf-8").split() if (tmp / "probe-import.log").exists() else []
+        ok("import asks gh outside the board lock", (True, {"free"}), (bool(probes), set(probes)))
     ok("the dry run reports what the run appends", dry.splitlines()[0].split(" would")[0], report.splitlines()[0].split(" appended")[0])
     b = bd.derive(bd.fold(bd.read_log(istore), "isoline"), NOW)
     ok("P7 16/20", (16, 20), bd.counts(b, b.phases["P7"]))
@@ -805,7 +927,11 @@ try:
     parser = check_page(html_text, "fixture page", bd.read_log(istore).hash, ("p7", "p7-t6", "p19", "p1", "decisions", "followups", "gaps"))
     has("P19's row says what unblocked it", "T12 unblocked by P11 merge · 10:49", html_text)
     has("P7.19's row says its clock stopped", "(clock stopped)", html_text)
-    has("P1's tasks have no time", ">no time<", html_text)
+    p5b_html = phase_html(html_text, "P5b")
+    ok("a run of tasks one need holds names its blocker once, not once per task", (True, 1),
+       ("holds the next" in p5b_html, p5b_html.count('<span class="tnote">')))
+    ok("P1 landed: its row holds totals, no task list", (True, False),
+       ("Tasks</dt><dd>11/11" in phase_html(html_text, "P1"), 'class="tasks"' in phase_html(html_text, "P1")))
     golden = ACCEPTANCE / "rows.golden"
     rows_text = "\n".join(parser.rows) + "\n"
     if os.environ.get("STATUS_BOARD_UPDATE_GOLDEN"):
@@ -814,6 +940,194 @@ try:
     (tmp / "page.html").write_text(html_text, encoding="utf-8")
     if os.environ.get("STATUS_BOARD_KEEP_PAGE"):
         shutil.copy(tmp / "page.html", os.environ["STATUS_BOARD_KEEP_PAGE"])
+
+    # =============================================================================================
+    # Review round 1 (PR #25): each case below failed before its fix
+    # =============================================================================================
+
+    # A ledger line appended while the import runs is synced after it: the import records what it read.
+    real_read_ledger = bd.read_ledger
+    p7_first = p7_ledger.read_text(encoding="utf-8").splitlines()[0].strip()
+    appended: list[bool] = []
+
+    def import_holds_lock() -> bool:
+        if os.name != "posix":
+            return True
+        import fcntl  # noqa: PLC0415
+        fd = os.open(istore / "events.lock", os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+
+    def read_then_append(order, lines):
+        if not appended and lines and lines[0][1].strip() == p7_first and import_holds_lock():
+            appended.append(True)
+            with p7_ledger.open("a", encoding="utf-8") as f:
+                f.write("2026-12-01 16:30:00 Mid-import probe: dispatched (appended during the import)\n")
+        return real_read_ledger(order, lines)
+
+    bd.read_ledger = read_then_append
+    try:
+        run(import_argv, iclock, ienv)
+    finally:
+        bd.read_ledger = real_read_ledger
+    rc, out, _ = run(["-C", str(irepo), "sync", "--ledgers"], iclock, ienv)
+    ok("a ledger line appended during an import is synced after it", (True, True), (bool(appended), "task.start P7.step-mid-import-probe" in out))
+
+    rclock = Clock(t("2026-12-01 09:00:00"))
+    rstate = tmp / "rstate"
+    renv = {**env, "STATUS_BOARD_STATE": str(rstate)}
+
+    def fresh(name: str) -> Path:
+        d = tmp / "review" / name
+        run(["--board", str(d), "init", name, "--title", name], rclock, renv)
+        run(["--board", str(d), "phase", "add", "P1", "One"], rclock, renv)
+        return d
+
+    def rhook(mode: str, payload: dict) -> str:
+        _, out, _ = run(["check", "--hook", mode], rclock, renv, json.dumps(payload))
+        return out.strip()
+
+    def attached() -> dict:
+        return bd.read_json(rstate / "sessions.json", {})
+
+    # 1. Only a command that runs board.py itself attaches; only the page's owner is blocked at Stop.
+    r1 = fresh("r1")
+    board_py = HERE / "board.py"
+    for n, command in enumerate((f"grep -n board.py {r1}", f"cat {board_py}", "git log --oneline -- board.py",
+                                 f"echo 'python3 board.py --board {r1} note P1 x'", f"vim {board_py}")):
+        rhook("post-bash", {"session_id": f"mention-{n}", "cwd": R, "tool_input": {"command": command}})
+    ok("post-bash: a command that only mentions board.py attaches nothing", [], sorted(attached()))
+    rhook("post-bash", {"session_id": "ctl", "cwd": "/", "tool_input": {
+        "command": f"unset A B; STATUS_BOARD={r1} python3 {board_py} render --out {tmp / 'review' / 'r1.html'}"}})
+    rhook("post-bash", {"session_id": "rev", "cwd": "/", "tool_input": {"command": f"cd /tmp && {board_py} --board {r1} status"}})
+    ok("post-bash: python3 board.py … and board.py … attach", ["ctl", "rev"], sorted(attached()))
+    run(["--board", str(r1), "render", "--out", str(tmp / "review" / "r1.html")], rclock, renv)
+    rclock.tick()
+    run(["--board", str(r1), "note", "P1", "unpublished"], rclock, renv)
+    owner_stop = rhook("stop", {"session_id": "ctl", "cwd": "/"})
+    other_stop = rhook("stop", {"session_id": "rev", "cwd": "/"})
+    ok("stop: the session that renders the page is blocked while it is stale", "block",
+       json.loads(owner_stop).get("decision") if owner_stop else None)
+    ok("stop: any other attached session gets at most a systemMessage", (False, True),
+       ("decision" in json.loads(other_stop or "{}"), "systemMessage" in json.loads(other_stop or "{}")))
+    ok("prompt: only the owner is nagged", (True, ""),
+       (bool(rhook("prompt", {"session_id": "ctl"})), rhook("prompt", {"session_id": "rev"})))
+
+    # 3. Crash-safe append: a torn last line is repaired under the lock, and short writes loop.
+    r3 = fresh("r3")
+    with (r3 / "events.jsonl").open("a", encoding="utf-8") as f:
+        f.write('{"seq": 3, "at": "2026-12-01 09:0')
+    rclock.tick()
+    rc, _, err = run(["--board", str(r3), "note", "P1", "after a crash"], rclock, renv)
+    log = bd.read_log(r3)
+    ok("a torn last line is cut before the next append", (0, [], [1, 2, 3, 4]), (rc, log.problems, [e["seq"] for e in log.events]))
+    ok("... and the bytes it lost are recorded as a gap", True,
+       any(e["type"] == "import.unresolved" and "torn" in e["data"]["text"] and "2026-12-01 09:0" in e["data"]["text"] for e in log.events))
+    real_write = bd.os.write
+    bd.os.write = lambda fd, data: real_write(fd, bytes(data[:7]))
+    try:
+        rclock.tick()
+        rc, _, err = run(["--board", str(r3), "note", "P1", "written seven bytes at a time"], rclock, renv)
+    finally:
+        bd.os.write = real_write
+    ok("a short os.write is looped until the line is whole", (0, 5, []), (rc, bd.read_log(r3).seq, bd.read_log(r3).problems))
+
+    # 5. Publishing: PreToolUse snapshots the page; PostToolUse commits that snapshot, not the file now.
+    r5 = fresh("r5")
+    page5 = tmp / "review" / "r5.html"
+    run(["--board", str(r5), "render", "--out", str(page5)], rclock, renv)
+    rhook("post-bash", {"session_id": "ctl5", "cwd": "/", "tool_input": {"command": f"python3 {board_py} --board {r5} render"}})
+    published_hash = bd.page_meta(page5)["hash"]
+    rhook("pre-artifact", {"session_id": "ctl5", "tool_use_id": "tu-5", "tool_input": {"file_path": str(page5)}})
+    rclock.tick()
+    run(["--board", str(r5), "note", "P1", "written while the Artifact call ran"], rclock, renv)
+    ok("the page moved on while the call ran", True, bd.page_meta(page5)["hash"] != published_hash)
+    rhook("post-artifact", {"session_id": "ctl5", "tool_use_id": "tu-5", "tool_input": {
+        "file_path": str(page5), "url": "https://claude.ai/artifact/Snap5"}})
+    ok("post-artifact records the hash the pre-hook saw", published_hash, bd.read_json(r5 / "publish.json", {}).get("published_hash"))
+    rc, out, _ = run(["--board", str(r5), "check", "--json"], rclock, renv)
+    ok("... so the newer event still reads as unpublished", True, "S1" in {s["code"] for s in json.loads(out)["signals"]})
+
+    # 6. Ruling 2 covers every writing command.
+    r6 = fresh("r6")
+    lane_env = {**renv, "STATUS_BOARD_BY": "lane"}
+    for name, argv in (("undo", ["undo", "2", "x"]), ("published --unavailable", ["published", "--unavailable"]),
+                       ("sync", ["sync", "--ledgers"]), ("render --out", ["render", "--out", str(tmp / "review" / "lane.html")])):
+        rc, _, err = run(["--board", str(r6)] + argv, rclock, lane_env)
+        ok(f"a lane session may not {name}", (1, True), (rc, "may only note and block" in err))
+    ok("... and nothing was written", (2, False), (bd.read_log(r6).seq, (r6 / "publish.json").exists()))
+
+    # 8. The lock: gh is asked outside it; hooks never wait for it.
+    if os.name == "posix":
+        r8 = fresh("r8")
+        run(["--board", str(r8), "phase", "set", "P1", "--pr", "isoline#40"], rclock, renv)
+        run(["--board", str(r8), "set", "--repos", "isoline=contour-terminal/isoline"], rclock, renv)
+        (fake / "gh").write_text("#!/bin/sh\n[ -n \"$LOCKFILE\" ] && \"$PROBE_PYTHON\" \"$PROBE\" \"$LOCKFILE\" >> \"$PROBE_LOG\"\n"
+                                 "cat \"$GH_FIXTURE\"\n", encoding="utf-8")
+        os.environ.update(LOCKFILE=str(r8 / "events.lock"), PROBE_LOG=str(tmp / "probe-sync.log"), GH_FIXTURE=str(tmp / "pr.json"))
+        rc, out, _ = run(["--board", str(r8), "sync", "--gh"], rclock, renv)
+        os.environ.pop("LOCKFILE", None)
+        probes = (tmp / "probe-sync.log").read_text(encoding="utf-8").split() if (tmp / "probe-sync.log").exists() else []
+        ok("sync asks gh outside the board lock, then lands under it", ({"free"}, True), (set(probes), "phase.land P1" in out))
+        import fcntl  # noqa: PLC0415
+        run(["--board", str(r8), "render", "--out", str(tmp / "review" / "r8.html")], rclock, renv)
+        rhook("post-bash", {"session_id": "ctl8", "cwd": "/", "tool_input": {"command": f"python3 {board_py} --board {r8} render"}})
+        before = (r8 / "publish.json").read_text(encoding="utf-8")
+        held = os.open(r8 / "events.lock", os.O_RDWR)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        payload = json.dumps({"session_id": "ctl8", "tool_use_id": "tu-8", "tool_input": {
+            "file_path": str(tmp / "review" / "r8.html"), "url": "https://claude.ai/artifact/Busy8"}})
+        outs = []
+        try:
+            for _ in range(2):
+                try:
+                    proc = subprocess.run([sys.executable, str(board_py), "check", "--hook", "post-artifact"], input=payload,
+                                          capture_output=True, text=True, timeout=10, env={**os.environ, **renv})
+                    outs.append((proc.returncode, proc.stdout.strip()))
+                except subprocess.TimeoutExpired:
+                    outs.append(("timeout", ""))
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            os.close(held)
+        ok("a hook never waits for the lock: it skips the write", ([0, 0], before),
+           ([rc for rc, _ in outs], (r8 / "publish.json").read_text(encoding="utf-8")))
+        ok("... and warns once", (True, ""), ("busy" in outs[0][1], outs[1][1]))
+    else:
+        skipped.append("lock-scope cases (no fcntl)")
+
+    # 10. sessions.json read-modify-write is locked: 8 writers × 40 sessions, none lost.
+    sstate = tmp / "sstate"
+    attacher = ("import sys, datetime; sys.path.insert(0, %r); import board as bd\nfrom pathlib import Path\n"
+                "env = {'STATUS_BOARD_STATE': sys.argv[1]}\nnow = datetime.datetime(2026, 12, 1, 9)\n"
+                "for i in range(40):\n    bd.attach_session(env, sys.argv[2] + str(i), Path(sys.argv[1]), now)\n") % str(HERE)
+    procs = [subprocess.Popen([sys.executable, "-c", attacher, str(sstate), f"w{n}-"]) for n in range(8)]
+    ok("sessions.json: concurrent attaches all exit 0", [0] * 8, [p.wait() for p in procs])
+    ok("sessions.json: no attach is lost", 320, len(bd.read_json(sstate / "sessions.json", {})))
+
+    # 12. The fold cache: state.json, keyed by the log's length and hash, never authoritative.
+    r12 = fresh("r12")
+    for n in range(3):
+        rclock.tick()
+        run(["--board", str(r12), "note", "P1", f"note {n}"], rclock, renv)
+    run(["--board", str(r12), "status"], rclock, renv)
+    cache = bd.read_json(r12 / "state.json", {})
+    log = bd.read_log(r12)
+    ok("a read writes state.json keyed by the log's length and hash", (log.length if hasattr(log, "length") else None, log.hash),
+       (cache.get("length"), cache.get("hash")))
+    full = page.render(bd.fold(bd.read_log(r12), "r12"), rclock.now)
+    ok("a fold from the cache renders the same page", full, page.render(bd.load(r12) if hasattr(bd, "load") else None, rclock.now)
+       if hasattr(bd, "load") else None)
+    (r12 / "state.json").write_text(json.dumps({**cache, "board": {"garbage": True}}), encoding="utf-8")
+    ok("a corrupt cache with the right key is rebuilt, never trusted", full,
+       page.render(bd.load(r12), rclock.now) if hasattr(bd, "load") else None)
+    rclock.tick()
+    run(["--board", str(r12), "note", "P1", "one more"], rclock, renv)
+    ok("an append retires the cache it outdated", False, bd.read_json(r12 / "state.json", {}).get("hash") == cache.get("hash"))
 except StopIteration:
     pass
 finally:
@@ -825,16 +1139,46 @@ finally:
 
 hooks = json.loads((HERE.parent.parent / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
 wanted = {("UserPromptSubmit", None, "prompt"), ("Stop", None, "stop"), ("PostToolUse", "Bash", "post-bash"),
-          ("PostToolUse", "Artifact", "post-artifact")}
+          ("PreToolUse", "Artifact", "pre-artifact"), ("PostToolUse", "Artifact", "post-artifact")}
 found = set()
+board_hooks = []
 for event, groups in hooks.items():
     for group in groups:
         for h in group.get("hooks", []):
-            m = re.search(r"status-board/board\.py\" check --hook (\S+)", h.get("command", ""))
-            if m:
+            m = re.search(r"check --hook (\S+)", h.get("command", ""))
+            if m and "status-board/board.py" in h.get("command", ""):
                 found.add((event, group.get("matcher"), m.group(1)))
+                board_hooks.append(h["command"])
                 ok(f"hooks.json: {event} {m.group(1)} times out at 3 s", 3, h.get("timeout"))
-ok("hooks.json wires the four modes", wanted, found)
+ok("hooks.json wires the five modes", wanted, found)
+# The hooks fail open: no python3, no script, or any exception is a silent exit 0.
+bash = shutil.which("bash")
+if bash and os.name == "posix":
+    for command in board_hooks:
+        mode = re.search(r"check --hook (\S+)", command).group(1)
+        no_python = subprocess.run([bash, "-c", command], input="{}", capture_output=True, text=True, timeout=10,
+                                   env={"CLAUDE_PLUGIN_ROOT": str(HERE.parent.parent), "PATH": "/nonexistent"})
+        ok(f"hooks.json {mode}: no python3 on PATH exits 0 silently", (0, "", ""), (no_python.returncode, no_python.stdout, no_python.stderr))
+        no_script = subprocess.run([bash, "-c", command], input="{}", capture_output=True, text=True, timeout=10,
+                                   env={"CLAUDE_PLUGIN_ROOT": "/nonexistent", "PATH": os.environ.get("PATH", "")})
+        ok(f"hooks.json {mode}: a missing script exits 0 silently", (0, "", ""), (no_script.returncode, no_script.stdout, no_script.stderr))
+else:
+    skipped.append("hooks.json shell guards (no bash)")
+real_run_hook = bd.run_hook
+
+
+def exploding_hook(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+bd.run_hook = exploding_hook
+try:
+    hook_out, hook_err = io.StringIO(), io.StringIO()
+    hook_rc = bd.main(["check", "--hook", "stop"], env={"STATUS_BOARD_STATE": tempfile.gettempdir()},
+                      stdin=io.StringIO("{}"), stdout=hook_out, stderr=hook_err)
+finally:
+    bd.run_hook = real_run_hook
+ok("a hook that raises exits 0 with no output at all", (0, "", ""), (hook_rc, hook_out.getvalue(), hook_err.getvalue()))
 
 SOURCES = [HERE / "board.py", Path(__file__).resolve()]
 SOURCES.append(HERE / "page.py")

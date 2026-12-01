@@ -41,6 +41,7 @@ EVENTS = "events.jsonl"
 LOCK = "events.lock"
 PUBLISH = "publish.json"
 SYNC = "sync.json"
+STATE = "state.json"
 BOARDS = "boards.json"
 DEFAULT_PAGE = "board.html"
 NOTE_LIMIT = 600
@@ -65,12 +66,9 @@ PROV_RANK = {"logged": 1, "ledger": 2, "gh": 2, "git": 3, "estimate": 5, "inferr
 ESTIMATED = frozenset({"estimate", "inferred"})
 WRITERS = ("controller", "lane", "sync:ledger", "sync:gh", "migrate", "hook")
 
-# Step kinds colour the timeline. A fix round opens a step of kind "fix".
+# Step kinds colour the timeline. A fix round opens a step of kind "fix". The first is the default:
+# a step whose id names no other kind implements.
 STEP_KINDS = ("implement", "review", "fix", "gate", "ci", "merge")
-
-# Phase states in evaluation order, with how the page groups them (design §3.4, §9).
-PHASE_STATES = ("landed", "dropped", "running", "blocked", "ready", "waiting", "queued")
-TASK_STATES = ("done", "dropped", "blocked", "running", "ready", "queued")
 
 
 class Refused(Exception):
@@ -225,25 +223,41 @@ def state_dir(env: dict) -> Path:
 # =================================================================================================
 
 
+class Busy(Exception):
+    """The lock is held and the caller would not wait for it (a hook)."""
+
+
 @contextlib.contextmanager
-def locked(board_dir: Path):
-    board_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(board_dir / LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+def locked(board_dir: Path, wait: bool = True):
+    """The board's writer lock. wait=False raises Busy at once instead of waiting: hooks never wait."""
+    with lock_file(board_dir / LOCK, wait):
+        yield
+
+
+@contextlib.contextmanager
+def lock_file(path: Path, wait: bool = True):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         if os.name == "nt":  # pragma: no cover - exercised on Windows only
             import msvcrt
             import time
-            for _ in range(600):
+            for _ in range(600 if wait else 1):
                 try:
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
                 except OSError:
                     time.sleep(0.05)
             else:
+                if not wait:
+                    raise Busy(str(path))
                 raise Refused("the board is locked by another writer")
         else:
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError as exc:
+                raise Busy(str(path)) from exc
         yield
     finally:
         if os.name == "nt":  # pragma: no cover
@@ -254,11 +268,37 @@ def locked(board_dir: Path):
         os.close(fd)
 
 
-@dataclasses.dataclass
 class Log:
-    events: list[dict]
-    hash: str
-    problems: list[str]
+    """The complete lines of events.jsonl. `length` and `hash` key the fold cache; the events are parsed
+    on first use, so a cache hit never parses the log."""
+
+    def __init__(self, events: list[dict] | None = None, hash: str = "", problems: list[str] | None = None,
+                 raw: bytes | None = None) -> None:
+        self._raw = raw
+        self._events = events
+        self._problems = problems or []
+        self.hash = hash
+        self.length = len(raw) if raw is not None else 0
+
+    @property
+    def events(self) -> list[dict]:
+        if self._events is None:
+            self._events = []
+            for number, line in enumerate((self._raw or b"").splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                    if not isinstance(event, dict) or not isinstance(event.get("seq"), int):
+                        raise ValueError("not an event")
+                    self._events.append(event)
+                except ValueError as exc:
+                    self._problems.append(f"{EVENTS}:{number}: {exc}")
+        return self._events
+
+    @property
+    def problems(self) -> list[str]:
+        return self._problems if self.events is not None else []  # parsing the events is what finds them
 
     @property
     def seq(self) -> int:
@@ -272,44 +312,81 @@ def read_log(board_dir: Path) -> Log:
     except FileNotFoundError:
         raw = b""
     complete = raw[: raw.rfind(b"\n") + 1]
-    events, problems = [], []
-    for number, line in enumerate(complete.splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-            if not isinstance(event, dict) or not isinstance(event.get("seq"), int):
-                raise ValueError("not an event")
-            events.append(event)
-        except ValueError as exc:
-            problems.append(f"{EVENTS}:{number}: {exc}")
-    return Log(events, hashlib.sha256(complete).hexdigest()[:16], problems)
+    return Log(hash=hashlib.sha256(complete).hexdigest()[:16], raw=complete)
+
+
+def _read_at(fd: int, size: int, offset: int) -> bytes:
+    os.lseek(fd, offset, os.SEEK_SET)  # os.pread is POSIX-only
+    parts = []
+    while size > 0:
+        part = os.read(fd, size)
+        if not part:
+            break
+        parts.append(part)
+        size -= len(part)
+    return b"".join(parts)
+
+
+def _torn_tail(fd: int) -> tuple[int, bytes]:
+    """Where the last complete line ends, and the bytes after it (a writer that died mid-line)."""
+    size = os.fstat(fd).st_size
+    end = size
+    while end > 0:
+        start = max(0, end - 8192)
+        cut = _read_at(fd, end - start, start).rfind(b"\n")
+        if cut >= 0:
+            keep = start + cut + 1
+            return keep, _read_at(fd, size - keep, keep)
+        end = start
+    return 0, _read_at(fd, size, 0)
 
 
 def append(board_dir: Path, log: Log, events: list[dict]) -> list[dict]:
-    """Numbers and writes events after log (which must have been read under the lock)."""
+    """Numbers and writes events after log (which must have been read under the lock).
+
+    Crash-safe: a torn last line (a writer that died mid-line; under the lock nobody else is writing) is
+    cut off first and recorded as a gap holding the bytes it lost, and a short os.write is continued."""
     newer = [e.get("schema", 0) for e in log.events if e.get("schema", 0) > SCHEMA]
     if newer:
         raise Refused(f"this store was written by schema {max(newer)}; this board.py writes schema "
                       f"{SCHEMA} — use the newer plugin version")
-    seq = log.seq
-    lines = []
-    for event in events:
-        seq += 1
-        event["seq"] = seq
-        line = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-        if len(line.encode()) > LINE_LIMIT:
-            raise Refused(f"event too long ({len(line)} bytes); shorten its text")
-        lines.append(line + "\n")
-    if not lines:
+    if not events:
         return []
-    fd = os.open(board_dir / EVENTS, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    fd = os.open(board_dir / EVENTS, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
     try:
-        os.write(fd, "".join(lines).encode())
+        keep, lost = _torn_tail(fd)
+        if lost:
+            os.ftruncate(fd, keep)
+            events = [torn_gap(log, lost, events[0]), *events]
+        seq = log.seq
+        lines = []
+        for event in events:
+            seq += 1
+            event["seq"] = seq
+            line = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+            if len(line.encode()) > LINE_LIMIT:
+                raise Refused(f"event too long ({len(line)} bytes); shorten its text")
+            lines.append(line + "\n")
+        data = memoryview("".join(lines).encode())
+        while data:
+            data = data[os.write(fd, data):]
         os.fsync(fd)
     finally:
         os.close(fd)
+    with contextlib.suppress(OSError):
+        (board_dir / STATE).unlink()  # the fold cache keys on the log; an append retires it
     return events
+
+
+def torn_gap(log: Log, lost: bytes, first: dict) -> dict:
+    """The gap that records a cut torn line, with the bytes it lost (shortened), stamped like `first`."""
+    ids = [int(e["data"]["id"]) for e in log.events
+           if e.get("type") == "import.unresolved" and str((e.get("data") or {}).get("id", "")).isdigit()]
+    preview = lost[:300].decode("utf-8", "replace")
+    text = f"store: a torn last line ({len(lost)} bytes, from a writer that died mid-line) was cut: {preview!r}"
+    now = stamp(first.get("logged")) or system_clock()
+    return envelope("import.unresolved", None, {"id": str(max(ids, default=0) + 1), "text": text}, now,
+                    by=first.get("by") or "controller")
 
 
 def envelope(kind: str, ref: str | None, data: dict, now: datetime.datetime, *,
@@ -529,6 +606,11 @@ class Board:
             if phase is not None:
                 phase.tasks.append(ref)
         return task
+
+
+# The entities a cached fold holds, by name (the fold cache's tags).
+CACHE_TYPES: dict[str, type] = {cls.__name__: cls for cls in (Timed, Note, Idle, Step, Task, Phase, Blocker, Decision,
+                                                               FollowUp, PullRequest, Gap, Board)}
 
 
 # =================================================================================================
@@ -818,13 +900,28 @@ HANDLERS: dict[str, Callable] = {
 
 def step_kind(step_id: str) -> str:
     lowered = step_id.lower()
-    for kind in ("review", "fix", "gate", "ci", "merge"):
-        if kind in lowered:
-            return kind
-    return "implement"
+    return next((kind for kind in STEP_KINDS[1:] if kind in lowered), STEP_KINDS[0])
 
 
-def fold(log: Log, name: str = "") -> Board:
+def fold(log: Log, name: str = "", cache: Path | None = None, *, close: bool = True) -> Board:
+    """The board the log describes. With `cache` (a board dir), state.json answers when its key, the log's
+    length and hash, matches; it is only ever a cache (design §3.1, §5): anything else folds afresh.
+
+    close=False leaves a landed phase's open tasks open (close_landed): the importer reasons about what its
+    sources say, not about what a landing implies."""
+    if cache is not None and close:
+        cached = read_cache(cache, log, name)
+        if cached is not None:
+            return cached
+    b = _fold(log, name)
+    if close:
+        close_landed(b)
+    if cache is not None and close:
+        write_cache(cache, log, name, b)
+    return b
+
+
+def _fold(log: Log, name: str) -> Board:
     b = Board(name=name, seq=log.seq, hash=log.hash, count=len(log.events))
     b.undone = {int(e["ref"]) for e in log.events if e.get("type") == "undo" and str(e.get("ref", "")).isdigit()}
     for e in log.events:
@@ -859,32 +956,153 @@ def fold(log: Log, name: str = "") -> Board:
     return b
 
 
+def close_landed(b: Board) -> None:
+    """A landed phase closes everything it still holds at its landing (mistakes B4). Part of the fold, so
+    a blocker on such a task is judged against its closed end on the first derive."""
+    for phase in b.phases.values():
+        if phase.landed is None:
+            continue
+        for ref in phase.tasks:
+            task = b.tasks[ref]
+            if task.end is None and not task.dropped and (task.in_plan or task.start):
+                prov = phase.landed.prov if task.start else "inferred"
+                task.end = Timed(max(phase.landed.at, task.start.at) if task.start else phase.landed.at, prov)
+            _close_steps(task, phase.landed.at)
+
+
+# The fold cache (state.json): the folded board, keyed by the log it came from. Every entity is a dataclass
+# of plain values (CACHE_TYPES), so a tagged JSON form round-trips it exactly.
+
+
+def _encode(value):
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {"@": type(value).__name__, **{f.name: _encode(getattr(value, f.name)) for f in dataclasses.fields(value)}}
+    if isinstance(value, datetime.datetime):
+        return {"@t": value.isoformat()}
+    if isinstance(value, (set, frozenset)):
+        return {"@s": [_encode(v) for v in value]}
+    if isinstance(value, tuple):
+        return {"@u": [_encode(v) for v in value]}
+    if isinstance(value, dict):
+        return {"@d": [[_encode(k), _encode(v)] for k, v in value.items()]}
+    if isinstance(value, list):
+        return [_encode(v) for v in value]
+    return value
+
+
+def _decode(value):
+    if isinstance(value, list):
+        return [_decode(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if "@" in value:
+        return CACHE_TYPES[value["@"]](**{k: _decode(v) for k, v in value.items() if k != "@"})
+    if "@t" in value:
+        return datetime.datetime.fromisoformat(value["@t"])
+    if "@s" in value:
+        return {_decode(v) for v in value["@s"]}
+    if "@u" in value:
+        return tuple(_decode(v) for v in value["@u"])
+    if "@d" in value:
+        return {_decode(k): _decode(v) for k, v in value["@d"]}
+    raise ValueError("not a cached value")
+
+
+def read_cache(board_dir: Path, log: Log, name: str) -> Board | None:
+    entry = read_json(board_dir / STATE, {})
+    if not isinstance(entry, dict) or (entry.get("schema"), entry.get("length"), entry.get("hash"), entry.get("name")) != (
+            SCHEMA, log.length, log.hash, name):
+        return None
+    try:
+        board = _decode(entry["board"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return board if isinstance(board, Board) else None
+
+
+def write_cache(board_dir: Path, log: Log, name: str, b: Board) -> None:
+    """Best effort: a cache that cannot be written is simply not there."""
+    with contextlib.suppress(OSError):
+        tmp = board_dir / f".{STATE}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps({"schema": SCHEMA, "length": log.length, "hash": log.hash, "name": name,
+                                   "board": _encode(b)}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, board_dir / STATE)
+
+
+def load(board_dir: Path) -> Board:
+    """The board in `board_dir`, through its fold cache."""
+    return fold(read_log(board_dir), board_dir.name, board_dir)
+
+
+
+
 # =================================================================================================
 # Derived state: blockers, states, metrics, the graph (design §3.4, §3.5)
 # =================================================================================================
 
 
+def _never_met(b: Board, value: str) -> tuple[datetime.datetime | None, str]:
+    return None, ""
+
+
+def _phase_met(b: Board, value: str) -> tuple[datetime.datetime | None, str]:
+    phase = b.phases.get(value)
+    return (phase.landed.at, f"{value} merge") if phase and phase.landed else (None, "")
+
+
+def _task_met(b: Board, value: str) -> tuple[datetime.datetime | None, str]:
+    task = b.tasks.get(value)
+    return (task.end.at, f"{value} done") if task and task.end else (None, "")
+
+
+def _pr_met(b: Board, value: str) -> tuple[datetime.datetime | None, str]:
+    pr = b.prs.get(value)
+    return (pr.merged, f"PR {value} merge") if pr and pr.state == "merged" else (None, "")
+
+
+def _ci_met(b: Board, value: str) -> tuple[datetime.datetime | None, str]:
+    pr = b.prs.get(f"ci:{value}")
+    return (pr.at, f"CI {value} green") if pr and pr.ci == "green" else (None, "")
+
+
+@dataclasses.dataclass(frozen=True)
+class TargetKind:
+    """One kind of blocker target: how it is spelled, phrased, met, checked and fetched."""
+    prefix: bool                     # spelled "kind:value"; otherwise matched by `pattern`
+    pattern: re.Pattern | None
+    phrase: str                      # how a blocker on it reads on a row
+    link: str | None                 # where that phrase links, if anywhere on the page
+    met: Callable[[Board, str], tuple]  # when it was met, and by what; (None, "") while it is not
+    exists: Callable[[Board, str], bool]
+    gh_key: Callable[[str], str] | None = None  # the pr.state key `sync --gh` asks GitHub about
+
+
+def _named(b: Board, value: str) -> bool:
+    return bool(value)
+
+
+# Every target kind, one row each (design §3.4). Bare ids are tried in this order: a task before a phase;
+# anything else is "ext".
+TARGET_KINDS: dict[str, TargetKind] = {
+    "pr": TargetKind(True, None, "PR {value}", None, _pr_met, _named, gh_key=lambda value: value),
+    "ci": TargetKind(True, None, "CI run {short}", None, _ci_met, _named, gh_key=lambda value: f"ci:{value}"),
+    "owner": TargetKind(True, None, "you: {value}", None, _never_met, _named),
+    "ext": TargetKind(True, None, "{value}", None, _never_met, _named),
+    "task": TargetKind(False, TASK_REF, "{phase} · {task}", "{anchor}", _task_met, lambda b, value: value in b.tasks),
+    "phase": TargetKind(False, PHASE_REF, "{value} merge", "{anchor}", _phase_met, lambda b, value: value in b.phases),
+}
+OTHER_TARGET = "ext"
+
+
 def parse_target(target: str) -> tuple[str, str]:
     """'P7' → phase, 'P8.F1' → task, 'pr:isoline#32', 'ci:4659…', 'owner:…', 'ext:…'."""
-    for kind in ("pr", "ci", "owner", "ext"):
-        if target.startswith(kind + ":"):
+    for kind, spec in TARGET_KINDS.items():
+        if spec.prefix and target.startswith(kind + ":"):
             return kind, target[len(kind) + 1:].strip().strip('"')
-    if TASK_REF.match(target):
-        return "task", target
-    if PHASE_REF.match(target):
-        return "phase", target
-    return "ext", target
-
-
-# How a blocker reads on a row, and where it links: kind → (phrase, anchor). Data, not branches.
-TARGET_PHRASES = {
-    "phase": ("{value} merge", "{anchor}"),
-    "task": ("{phase} · {task}", "{anchor}"),
-    "pr": ("PR {value}", None),
-    "ci": ("CI run {short}", None),
-    "owner": ("you: {value}", None),
-    "ext": ("{value}", None),
-}
+    for kind, spec in TARGET_KINDS.items():
+        if spec.pattern is not None and spec.pattern.match(target):
+            return kind, target
+    return OTHER_TARGET, target
 
 
 def anchor(ref: str) -> str:
@@ -897,7 +1115,7 @@ def anchor(ref: str) -> str:
 
 def target_phrase(target: str) -> tuple[str, str | None]:
     kind, value = parse_target(target)
-    phrase, link = TARGET_PHRASES[kind]
+    phrase, link = TARGET_KINDS[kind].phrase, TARGET_KINDS[kind].link
     m = TASK_REF.match(value) if kind == "task" else None
     fields = {"value": value, "anchor": anchor(value), "short": value[:4] + "…" if len(value) > 6 else value,
               "phase": m.group(1) if m else "", "task": m.group(2) if m else ""}
@@ -907,28 +1125,12 @@ def target_phrase(target: str) -> tuple[str, str | None]:
 def satisfied_at(b: Board, target: str) -> tuple[datetime.datetime | None, str]:
     """When the target was met, and by what; None while it is not."""
     kind, value = parse_target(target)
-    if kind == "phase":
-        phase = b.phases.get(value)
-        return (phase.landed.at, f"{value} merge") if phase and phase.landed else (None, "")
-    if kind == "task":
-        task = b.tasks.get(value)
-        return (task.end.at, f"{value} done") if task and task.end else (None, "")
-    if kind == "pr":
-        pr = b.prs.get(value)
-        return (pr.merged, f"PR {value} merge") if pr and pr.state == "merged" else (None, "")
-    if kind == "ci":
-        pr = b.prs.get(f"ci:{value}")
-        return (pr.at, f"CI {value} green") if pr and pr.ci == "green" else (None, "")
-    return None, ""
+    return TARGET_KINDS[kind].met(b, value)
 
 
 def target_exists(b: Board, target: str) -> bool:
     kind, value = parse_target(target)
-    if kind == "phase":
-        return value in b.phases
-    if kind == "task":
-        return value in b.tasks
-    return bool(value)
+    return TARGET_KINDS[kind].exists(b, value)
 
 
 def all_blockers(b: Board) -> list[Blocker]:
@@ -971,6 +1173,8 @@ def union_seconds(spans: list[tuple]) -> float:
 
 
 def derive(b: Board, now: datetime.datetime) -> Board:
+    """The state at `now`: blockers, task and phase states, metrics and the graph. Pure over the fold: it
+    writes only the derived fields, each from scratch, so a second call gives the same answer."""
     b.now = now
     blockers = all_blockers(b)
     for blocker in blockers:
@@ -1000,17 +1204,6 @@ def derive(b: Board, now: datetime.datetime) -> Board:
         for holder in held if carried else [blocker.holder]:
             live_on.setdefault(holder, []).append(blocker)
     b.live_on = live_on
-
-    # A landed phase closes everything it still holds at its landing (mistakes B4).
-    for phase in b.phases.values():
-        if phase.landed is None:
-            continue
-        for ref in phase.tasks:
-            task = b.tasks[ref]
-            if task.end is None and not task.dropped and (task.in_plan or task.start):
-                prov = phase.landed.prov if task.start else "inferred"
-                task.end = Timed(max(phase.landed.at, task.start.at) if task.start else phase.landed.at, prov)
-            _close_steps(task, phase.landed.at)
 
     for task in b.tasks.values():
         holes = []
@@ -1198,6 +1391,13 @@ TASK_PART = re.compile(r"^(\d+)([a-z])$")
 FINAL_LINE = re.compile(r"^(?:Whole-branch final review|Final (?:whole-branch )?review|Finish agent)\b", re.I)
 # A step outside the plan, in progress or over: "Rebase onto master: running (own step, before Task 7)".
 STEP_LINE = re.compile(r"^([A-Z][\w' -]{2,60}?):\s*(running|dispatched|started|complete|completed|done)\b")
+# ... closed without the colon ("Rebase done → 3e9be4e"): only a step the ledger opened, never a new one.
+STEP_CLOSE = re.compile(r"^([A-Z][\w' -]{2,60}?)\s+(?:complete|completed|done)\b")
+STEP_OPEN_WORDS = frozenset({"running", "dispatched", "started"})
+
+
+def step_ref(title: str) -> str:
+    return "step-" + re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
 
 
 def plan_task_of(planned: set | list, task_id: str) -> str | None:
@@ -1246,6 +1446,7 @@ def read_ledger(order: list[str], lines: list[tuple[int, str]]) -> list[LedgerEn
         if base and base != line.task:
             last_part[base] = line.task
     entries = []
+    opened: set[str] = set()
     for line in parsed:
         entry = LedgerEntry(line)
         if line.task and line.verb:
@@ -1258,8 +1459,12 @@ def read_ledger(order: list[str], lines: list[tuple[int, str]]) -> list[LedgerEn
             entry.task, entry.verb, entry.final = order[-1], "start", True
         elif not line.task and (step := STEP_LINE.match(line.body.strip())):
             entry.title = step.group(1).strip()
-            entry.task = "step-" + re.sub(r"[^a-z0-9]+", "-", entry.title.lower()).strip("-")
-            entry.verb = "start" if step.group(2).lower() in ("running", "dispatched", "started") else "done"
+            entry.task = step_ref(entry.title)
+            entry.verb = "start" if step.group(2).lower() in STEP_OPEN_WORDS else "done"
+            opened.add(entry.task)
+        elif not line.task and (step := STEP_CLOSE.match(line.body.strip())) and step_ref(step.group(1)) in opened:
+            entry.title = step.group(1).strip()
+            entry.task, entry.verb = step_ref(entry.title), "done"
         entries.append(entry)
     return entries
 
@@ -1746,9 +1951,12 @@ def render_to(board_dir: Path, b: Board, out: Path, now: datetime.datetime) -> i
     return len(html.encode())
 
 
-def record_publish(board_dir: Path, path: Path, url: str | None, now: datetime.datetime) -> dict:
-    meta = page_meta(path)
-    with locked(board_dir):
+def record_publish(board_dir: Path, path: Path, url: str | None, now: datetime.datetime, *,
+                   meta: dict | None = None, session: str | None = None, wait: bool = True) -> dict:
+    """Record a publish of `path`: the hash and seq it carried (`meta`, the PreToolUse snapshot, else the
+    file as it is now). The publishing session owns the page from then on."""
+    meta = page_meta(path) if meta is None else meta
+    with locked(board_dir, wait):
         publish = read_json(board_dir / PUBLISH, {})
         if url:
             publish["url"] = url
@@ -1756,8 +1964,21 @@ def record_publish(board_dir: Path, path: Path, url: str | None, now: datetime.d
                        at=when(now), path=str(path))
         publish.setdefault("out", str(path))
         publish.pop("unavailable_until", None)
+        if session:
+            publish["owner"] = session
         write_json(board_dir / PUBLISH, publish)
     return publish
+
+
+def set_owner(board_dir: Path, session: str | None, wait: bool = True) -> None:
+    """The session that renders the page owns it: only the owner is held at Stop (design §7)."""
+    if not session:
+        return
+    with locked(board_dir, wait):
+        publish = read_json(board_dir / PUBLISH, {})
+        if publish.get("owner") != session:
+            publish["owner"] = session
+            write_json(board_dir / PUBLISH, publish)
 
 
 # =================================================================================================
@@ -1859,46 +2080,69 @@ def repo_slug(b: Board, key: str) -> str | None:
     return None
 
 
-def sync_gh(ctx: Context, b: Board) -> tuple[list[dict], list[str]]:
-    events, problems = [], []
+def gh_wanted(b: Board) -> dict[str, list[Phase]]:
+    """What `sync --gh` asks GitHub about: each unlanded phase's PR (→ the phases it lands), and every
+    pr:/ci: target of a live blocker."""
     wanted: dict[str, list[Phase]] = {}
     for phase in b.phases.values():
         if phase.pr and not phase.landed:
             wanted.setdefault(phase.pr, []).append(phase)
     for blocker in all_blockers(b):
         kind, value = parse_target(blocker.target)
-        if kind in ("pr", "ci") and satisfied_at(b, blocker.target)[0] is None:
-            wanted.setdefault(f"{kind}:{value}" if kind == "ci" else value, [])
-    for key, phases in wanted.items():
+        key_of = TARGET_KINDS[kind].gh_key
+        if key_of is not None and satisfied_at(b, blocker.target)[0] is None:
+            wanted.setdefault(key_of(value), [])
+    return wanted
+
+
+def gh_query(b: Board, key: str) -> list[str] | str:
+    """The gh arguments that read `key`, or why there are none."""
+    if key.startswith("ci:"):
+        run_id = key[3:]
+        repo = next(iter(b.repos.values()), None) if "/" not in run_id else run_id.rsplit("/", 1)[0]
+        return ["run", "view", run_id.rsplit("/", 1)[-1], *(["-R", repo] if repo else []), "--json", "status,conclusion,updatedAt"]
+    repo_key, _, number = key.partition("#")
+    slug = repo_slug(b, repo_key)
+    if not slug or not number.isdigit():
+        return f"gh: no repository for {key}; board.py set --repos {repo_key}=owner/repo"
+    return ["pr", "view", number, "-R", slug, "--json", "state,mergedAt,mergeCommit,statusCheckRollup"]
+
+
+def fetch_gh(b: Board) -> dict[str, object | None]:
+    """Ask GitHub, with no lock held: the network may take seconds (design §5)."""
+    fetched: dict[str, object | None] = {}
+    for key in gh_wanted(b):
+        query = gh_query(b, key)
+        if isinstance(query, list):
+            fetched[key] = gh_json(query)
+    return fetched
+
+
+def gh_events(ctx: Context, b: Board, fetched: dict[str, object | None]) -> tuple[list[dict], list[str]]:
+    """The events GitHub's answers make, judged against `b` (folded under the lock: dedupe happens here)."""
+    events, problems = [], []
+    for key, phases in gh_wanted(b).items():
+        query = gh_query(b, key)
+        if isinstance(query, str):
+            problems.append(query)
+            continue
+        if key not in fetched:
+            continue  # wanted only since the fetch; the next sync asks
+        data = fetched[key]
+        if not isinstance(data, dict):
+            problems.append(f"gh: cannot read {'run ' + key[3:] if key.startswith('ci:') else key}")
+            continue
+        old = b.prs.get(key)
         if key.startswith("ci:"):
-            run_id = key[3:]
-            repo = next(iter(b.repos.values()), None) if "/" not in run_id else run_id.rsplit("/", 1)[0]
-            data = gh_json(["run", "view", run_id.rsplit("/", 1)[-1], *(["-R", repo] if repo else []),
-                            "--json", "status,conclusion,updatedAt"])
-            if not isinstance(data, dict):
-                problems.append(f"gh: cannot read run {run_id}")
-                continue
             state = ci_state([data])
-            old = b.prs.get(key)
             if old is None or old.ci != state:
                 events.append(envelope("pr.state", key, {"ci": state}, ctx.now,
                                        at=from_utc_iso(data.get("updatedAt")) or ctx.now, by="sync:gh", prov="gh"))
-            continue
-        repo_key, _, number = key.partition("#")
-        slug = repo_slug(b, repo_key)
-        if not slug or not number.isdigit():
-            problems.append(f"gh: no repository for {key}; board.py set --repos {repo_key}=owner/repo")
-            continue
-        data = gh_json(["pr", "view", number, "-R", slug, "--json",
-                        "state,mergedAt,mergeCommit,statusCheckRollup"])
-        if not isinstance(data, dict):
-            problems.append(f"gh: cannot read {key}")
             continue
         state = (data.get("state") or "").lower() or None
         ci = ci_state(data.get("statusCheckRollup"))
         merged = from_utc_iso(data.get("mergedAt"))
         commit = (data.get("mergeCommit") or {}).get("oid")
-        old = b.prs.get(key)
         if old is None or (old.state, old.ci) != (state, ci):
             payload = {"state": state, "ci": ci}
             if merged:
@@ -1917,6 +2161,9 @@ def sync_gh(ctx: Context, b: Board) -> tuple[list[dict], list[str]]:
 
 def cmd_sync(ctx: Context, b: Board, args) -> int:
     both = not args.ledgers and not args.gh
+    with_gh = args.gh or both
+    # GitHub first, outside the lock; the answers are judged against the fold read under it.
+    fetched = fetch_gh(fold(read_log(ctx.board_dir), ctx.board_dir.name)) if with_gh else {}
     with locked(ctx.board_dir):
         log = read_log(ctx.board_dir)
         b = fold(log, ctx.board_dir.name)
@@ -1926,12 +2173,12 @@ def cmd_sync(ctx: Context, b: Board, args) -> int:
             new, bad = sync_ledgers(ctx, b, state)
             events += new
             problems += bad
-        if args.gh or both:
-            new, bad = sync_gh(ctx, b)
+        if with_gh:
+            new, bad = gh_events(ctx, b, fetched)
             events += new
             problems += bad
         if not args.dry_run:
-            append(ctx.board_dir, log, events)
+            events = append(ctx.board_dir, log, events)
             state["at"] = when(ctx.now)
             write_json(ctx.board_dir / SYNC, state)
     for event in events:
@@ -2031,18 +2278,20 @@ def sessions_path(env: dict) -> Path:
     return state_dir(env) / "sessions.json"
 
 
-def attach_session(env: dict, session: str | None, board_dir: Path, now: datetime.datetime) -> None:
+def attach_session(env: dict, session: str | None, board_dir: Path, now: datetime.datetime, wait: bool = True) -> None:
+    """Record `session` as watching `board_dir`: a read-modify-write of sessions.json under its own lock."""
     if not session:
         return
     path = sessions_path(env)
-    sessions = read_json(path, {})
-    stale = [k for k, v in sessions.items()
-             if (now - (stamp(v.get("last_seen")) or now)).total_seconds() > ATTACH_HOURS * 3600 * 7]
-    for key in stale:
-        sessions.pop(key)
-    publish = read_json(board_dir / PUBLISH, {})
-    sessions[session] = {"board_dir": str(board_dir), "out_path": publish.get("out"), "last_seen": when(now)}
-    write_json(path, sessions)
+    with lock_file(path.with_name("sessions.lock"), wait):
+        sessions = read_json(path, {})
+        stale = [k for k, v in sessions.items()
+                 if (now - (stamp(v.get("last_seen")) or now)).total_seconds() > ATTACH_HOURS * 3600 * 7]
+        for key in stale:
+            sessions.pop(key)
+        publish = read_json(board_dir / PUBLISH, {})
+        sessions[session] = {"board_dir": str(board_dir), "out_path": publish.get("out"), "last_seen": when(now)}
+        write_json(path, sessions)
 
 
 def attached_board(env: dict, session: str | None, now: datetime.datetime) -> Path | None:
@@ -2058,16 +2307,68 @@ def attached_board(env: dict, session: str | None, now: datetime.datetime) -> Pa
     return path if (path / EVENTS).exists() else None
 
 
-def board_from_command(command: str, cwd: Path, env: dict) -> Path | None:
-    """Which board a Bash command's board.py call used: -C, --board, STATUS_BOARD=, or the cwd."""
-    try:
-        words = shlex.split(command, comments=False)
-    except ValueError:
-        words = command.split()
-    repo, board, board_env = cwd, None, None
+SHELL_OPERATORS = frozenset({"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "{", "}", "!"})
+PYTHON = re.compile(r"^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$")
+ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+# board.py's global options that take a value: skipped when looking for the command word.
+VALUED_OPTIONS = frozenset({"-C", "--board", "--at", "--commit"})
+
+
+@dataclasses.dataclass
+class Invocation:
+    """One simple command of a Bash line that runs board.py itself."""
+    args: list[str]         # the words after board.py
+    assignments: dict       # VAR=value words before it
+
+    @property
+    def command(self) -> str | None:
+        skip = False
+        for word in self.args:
+            if skip:
+                skip = False
+            elif word in VALUED_OPTIONS:
+                skip = True
+            elif not word.startswith("-"):
+                return word
+        return None
+
+
+def board_invocations(command: str) -> list[Invocation]:
+    """The simple commands whose program is board.py: argv[0] is board.py, or argv[0] is python and argv[1]
+    is board.py. A command that only mentions board.py (grep, cat, echo, an editor) is none of them."""
+    out = []
+    for text in command.splitlines() or [command]:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        try:
+            words = list(lexer)
+        except ValueError:
+            continue
+        simple: list[list[str]] = [[]]
+        for word in words:
+            if word in SHELL_OPERATORS:
+                simple.append([])
+            else:
+                simple[-1].append(word)
+        for argv in simple:
+            assignments = {}
+            while argv and ASSIGNMENT.match(argv[0]):
+                key, _, value = argv.pop(0).partition("=")
+                assignments[key] = value
+            names = [Path(word).name for word in argv[:2]]
+            if names[:1] == ["board.py"]:
+                out.append(Invocation(argv[1:], assignments))
+            elif len(names) == 2 and PYTHON.match(names[0]) and names[1] == "board.py":
+                out.append(Invocation(argv[2:], assignments))
+    return out
+
+
+def board_of_invocation(invocation: Invocation, cwd: Path, env: dict) -> Path | None:
+    """Which board an invocation used: -C, --board, STATUS_BOARD=, or the cwd."""
+    repo, board = cwd, None
+    words = invocation.args
     for i, word in enumerate(words):
-        if word.startswith("STATUS_BOARD="):
-            board_env = word.split("=", 1)[1]
         if word == "-C" and i + 1 < len(words):
             repo = Path(os.path.expanduser(words[i + 1]))
             if not repo.is_absolute():
@@ -2077,8 +2378,8 @@ def board_from_command(command: str, cwd: Path, env: dict) -> Path | None:
         if word.startswith("--board="):
             board = word.split("=", 1)[1]
     scoped = dict(env)
-    if board_env:
-        scoped["STATUS_BOARD"] = board_env
+    if invocation.assignments.get("STATUS_BOARD"):
+        scoped["STATUS_BOARD"] = invocation.assignments["STATUS_BOARD"]
     try:
         path = resolve_board(board, repo, scoped)
     except Refused:
@@ -2096,68 +2397,162 @@ def urls_in(value) -> list[str]:
     return []
 
 
-def run_hook(mode: str, payload: dict, env: dict, now: datetime.datetime, out, err) -> int:
+def board_for_page(env: dict, session: str | None, file_path: str, now: datetime.datetime) -> Path | None:
+    """The board whose rendered page `file_path` is, among those sessions are attached to."""
+    candidates = []
+    attached = attached_board(env, session, now)
+    if attached:
+        candidates.append(attached)
+    candidates += [Path(v["board_dir"]) for v in read_json(sessions_path(env), {}).values() if v.get("board_dir")]
+    for board_dir in candidates:
+        publish = read_json(board_dir / PUBLISH, {})
+        outs = {str(Path(p).expanduser().resolve()) for p in (publish.get("out"), publish.get("path")) if p}
+        if file_path in outs:
+            return board_dir
+    return None
+
+
+def snapshot_path(env: dict, session: str | None, tool_use: str | None, file_path: str) -> Path:
+    key = hashlib.sha1(f"{session}|{tool_use}|{file_path}".encode()).hexdigest()[:20]
+    return state_dir(env) / "publishing" / f"{key}.json"
+
+
+def warn_busy(env: dict, session: str | None, out, what: str) -> None:
+    """One systemMessage per busy spell and session; a later write that gets the lock re-arms it."""
+    marker = state_dir(env) / "busy" / hashlib.sha1(str(session).encode()).hexdigest()[:20]
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+    except FileExistsError:
+        return
+    out(json.dumps({"systemMessage": f"status-board: the board is busy (another writer holds its lock); {what}"}))
+
+
+def calm(env: dict, session: str | None) -> None:
+    with contextlib.suppress(OSError):
+        (state_dir(env) / "busy" / hashlib.sha1(str(session).encode()).hexdigest()[:20]).unlink()
+
+
+def hook_post_bash(payload: dict, env: dict, now: datetime.datetime, out) -> None:
+    """Attach the session to the board a board.py command used; a `render` makes it the page's owner."""
     session = payload.get("session_id")
+    command = (payload.get("tool_input") or {}).get("command") or ""
+    if "board.py" not in command:  # the cheap test first: most commands never get past it
+        return
     cwd = Path(payload.get("cwd") or os.getcwd())
+    for invocation in board_invocations(command):
+        board_dir = board_of_invocation(invocation, cwd, env)
+        if board_dir is None:
+            continue
+        try:
+            attach_session(env, session, board_dir, now, wait=False)
+            if invocation.command == "render":
+                set_owner(board_dir, session, wait=False)
+            calm(env, session)
+        except Busy:
+            warn_busy(env, session, out, "this session was not attached; the next board.py command attaches it")
+        return
+
+
+def hook_pre_artifact(payload: dict, env: dict, now: datetime.datetime, out) -> None:
+    """Snapshot the page about to be published: the hash it carries now is the one the publish shows."""
+    session = payload.get("session_id")
     tool_input = payload.get("tool_input") or {}
-    if mode == "post-bash":
-        command = tool_input.get("command") or ""
-        if "board.py" not in command:
-            return 0
-        board_dir = board_from_command(command, cwd, env)
-        if board_dir is not None:
-            attach_session(env, session, board_dir, now)
-        return 0
-    if mode == "post-artifact":
-        file_path = tool_input.get("file_path")
-        if not file_path:
-            return 0
-        file_path = str(Path(file_path).expanduser().resolve())
-        candidates = []
-        attached = attached_board(env, session, now)
-        if attached:
-            candidates.append(attached)
-        candidates += [Path(v["board_dir"]) for v in read_json(sessions_path(env), {}).values()]
-        for board_dir in candidates:
-            publish = read_json(board_dir / PUBLISH, {})
-            outs = {str(Path(p).expanduser().resolve()) for p in (publish.get("out"), publish.get("path")) if p}
-            if file_path in outs:
-                urls = ([tool_input["url"]] if tool_input.get("url") else []) or urls_in(payload.get("tool_response"))
-                record_publish(board_dir, Path(file_path), urls[0] if urls else None, now)
-                return 0
-        return 0
+    if not tool_input.get("file_path"):
+        return
+    file_path = str(Path(tool_input["file_path"]).expanduser().resolve())
+    board_dir = board_for_page(env, session, file_path, now)
+    if board_dir is None:
+        return
+    meta = page_meta(Path(file_path))
+    target = snapshot_path(env, session, payload.get("tool_use_id"), file_path)
+    if target.parent.is_dir():  # a call that failed never reached PostToolUse: its snapshot expires
+        for old in target.parent.glob("*.json"):
+            with contextlib.suppress(OSError):
+                if now.timestamp() - old.stat().st_mtime > ATTACH_HOURS * 3600:
+                    old.unlink()
+    write_json(target,
+               {"board_dir": str(board_dir), "path": file_path, "hash": meta.get("hash"), "seq": meta.get("seq"),
+                "at": when(now)})
+
+
+def hook_post_artifact(payload: dict, env: dict, now: datetime.datetime, out) -> None:
+    """Record the publish: the PreToolUse snapshot when there is one, else the file as it is now."""
+    session = payload.get("session_id")
+    tool_input = payload.get("tool_input") or {}
+    if not tool_input.get("file_path"):
+        return
+    file_path = str(Path(tool_input["file_path"]).expanduser().resolve())
+    snapshot_file = snapshot_path(env, session, payload.get("tool_use_id"), file_path)
+    snapshot = read_json(snapshot_file, None)
+    board_dir = Path(snapshot["board_dir"]) if snapshot else board_for_page(env, session, file_path, now)
+    if board_dir is None:
+        return
+    meta = {"hash": snapshot.get("hash"), "seq": snapshot.get("seq")} if snapshot else None
+    urls = ([tool_input["url"]] if tool_input.get("url") else []) or urls_in(payload.get("tool_response"))
+    try:
+        record_publish(board_dir, Path(file_path), urls[0] if urls else None, now, meta=meta, session=session, wait=False)
+        calm(env, session)
+    except Busy:
+        warn_busy(env, session, out, "this publish was not recorded — after it, run: board.py published")
+        return
+    with contextlib.suppress(OSError):
+        snapshot_file.unlink()
+
+
+def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out) -> None:
+    """prompt and stop: the staleness line, for the page's owner. Stop blocks only the owner, and only on
+    a stale signal; another attached session gets at most a systemMessage, and no prompt line."""
+    session = payload.get("session_id")
     board_dir = attached_board(env, session, now)
     if board_dir is None:
-        return 0
+        return
     if mode == "stop" and payload.get("stop_hook_active"):
-        return 0
-    b = fold(read_log(board_dir), board_dir.name)
+        return
+    owner = session is not None and read_json(board_dir / PUBLISH, {}).get("owner") == session
+    if mode == "prompt" and not owner:
+        return
+    b = load(board_dir)
     sigs = signals(board_dir, b, now, with_git=(mode != "stop"))
     if not sigs:
-        return 0
+        return
     line = check_line(board_dir, sigs, b)
     if mode == "prompt":
         out(line)
-        return 0
-    if any(s.severity == "stale" for s in sigs):
+    elif owner and any(s.severity == "stale" for s in sigs):
         out(json.dumps({"decision": "block", "reason": line}))
     else:
         out(json.dumps({"systemMessage": line}))
+
+
+HOOKS: dict[str, Callable] = {
+    "post-bash": hook_post_bash,
+    "pre-artifact": hook_pre_artifact,
+    "post-artifact": hook_post_artifact,
+    "prompt": lambda payload, env, now, out: hook_check("prompt", payload, env, now, out),
+    "stop": lambda payload, env, now, out: hook_check("stop", payload, env, now, out),
+}
+
+
+def run_hook(mode: str, payload: dict, env: dict, now: datetime.datetime, out, err) -> int:
+    handler = HOOKS.get(mode)
+    if handler is not None:
+        handler(payload, env, now, out)
     return 0
 
 
 def cmd_check(ctx: Context, args, stdin) -> int:
     if args.hook:
-        try:
-            payload = json.loads(stdin.read() or "{}")
-        except ValueError:
-            payload = {}
-        try:
-            return run_hook(args.hook, payload, ctx.env, ctx.now, ctx.out, ctx.err)
-        except Exception as exc:  # a hook never breaks the session: report and stay silent
-            ctx.err(f"status-board hook: {exc}")
-            return 0
-    b = fold(read_log(ctx.board_dir), ctx.board_dir.name)
+        # A hook fails open: any error is a silent exit 0, never a broken turn (design §7).
+        with contextlib.suppress(Exception):
+            try:
+                payload = json.loads(stdin.read() or "{}")
+            except ValueError:
+                payload = {}
+            if isinstance(payload, dict):
+                run_hook(args.hook, payload, ctx.env, ctx.now, ctx.out, ctx.err)
+        return 0
+    b = load(ctx.board_dir)
     sigs = signals(ctx.board_dir, b, ctx.now)
     if args.json:
         ctx.out(json.dumps({"schema": SCHEMA, "seq": b.seq, "hash": b.hash,
@@ -2216,8 +2611,8 @@ def cmd_graph(ctx: Context, b: Board, args) -> int:
 
 
 def cmd_log(ctx: Context, log: Log, args) -> int:
-    events = [e for e in log.events if not args.ref or str(e.get("ref") or "").split(".")[0] == args.ref
-              or e.get("ref") == args.ref]
+    events = [e for e in log.events if (not args.ref or str(e.get("ref") or "").split(".")[0] == args.ref
+                                        or e.get("ref") == args.ref) and (not args.type or e.get("type") == args.type)]
     for e in events[-args.tail:]:
         ctx.out(f"{e['seq']:>5} {e.get('at')} {e.get('by', ''):<11} {summary_line(e)}")
     return 0
@@ -2351,6 +2746,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = cmd("log", "the events")
     c.add_argument("--tail", type=int, default=20)
     c.add_argument("--ref")
+    c.add_argument("--type", help="only events of this type, e.g. decide")
     c = cmd("render", "write the page")
     c.add_argument("--out")
     c = cmd("published", "record a publish (the PostToolUse hook does this)")
@@ -2359,7 +2755,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--unavailable", action="store_true")
     c.add_argument("--minutes", type=int, default=UNAVAILABLE_MINUTES)
     c = cmd("check", "is the page current?")
-    c.add_argument("--hook", choices=("prompt", "stop", "post-bash", "post-artifact"))
+    c.add_argument("--hook", choices=tuple(HOOKS))
     c.add_argument("--json", action="store_true")
     c = cmd("attach", "attach this session to the board explicitly")
     c.add_argument("--session")
@@ -2387,12 +2783,25 @@ EVENT_COMMANDS: dict[str, Callable] = {
     "drop": cmd_drop, "decide": cmd_decide, "followup": cmd_followup,
 }
 LANE_COMMANDS = frozenset({"note", "block"})  # owner ruling 2: lanes may only note and block
+# The other commands that write the store or its publish state, and when they do; a lane runs none of them.
+WRITING_COMMANDS: dict[str, Callable] = {
+    "undo": lambda args: True,
+    "sync": lambda args: not args.dry_run,
+    "import": lambda args: not args.dry_run or args.ack is not None,
+    "published": lambda args: True,
+    "render": lambda args: bool(args.out),
+    "attach": lambda args: bool(args.out),
+}
+
+
+def writes(command: str, args) -> bool:
+    return command in EVENT_COMMANDS or WRITING_COMMANDS.get(command, lambda a: False)(args)
 
 
 def auto_render(ctx: Context) -> None:
     publish = read_json(ctx.board_dir / PUBLISH, {})
     out = publish.get("out")
-    b = fold(read_log(ctx.board_dir), ctx.board_dir.name)
+    b = load(ctx.board_dir)
     if out:
         render_to(ctx.board_dir, b, Path(out), ctx.now)
     line = publish_line(ctx.board_dir, b)
@@ -2416,9 +2825,11 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
     argv = list(sys.argv[1:] if argv is None else argv)
     # Hooks first and cheapest: an unattached session costs one small file read.
     if argv[:2] == ["check", "--hook"] and len(argv) >= 3:
-        args = argparse.Namespace(hook=argv[2], json=False)
-        ctx = Context(Path("."), Path("."), clock(), None, False, None, "hook", env, out, err)
-        return cmd_check(ctx, args, stdin)
+        with contextlib.suppress(Exception):  # a hook fails open (design §7)
+            args = argparse.Namespace(hook=argv[2], json=False)
+            ctx = Context(Path("."), Path("."), clock(), None, False, None, "hook", env, out, err)
+            cmd_check(ctx, args, stdin)
+        return 0
     parser = build_parser()
     try:
         with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
@@ -2467,14 +2878,13 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
             raise UsageError(f"STATUS_BOARD_BY is one of {', '.join(WRITERS)}")
         ctx = Context(board_dir, repo, now, at, at_given, commit, by, env, out, err,
                       getattr(args, "quiet", False), env.get("CLAUDE_SESSION_ID"))
+        if by == "lane" and command not in LANE_COMMANDS and writes(command, args):
+            raise Refused(f"a lane session may only note and block; the controller runs {command}")
         if command in EVENT_COMMANDS:
-            if by == "lane" and command not in LANE_COMMANDS:
-                raise Refused(f"a lane session may only note and block; the controller logs {command}")
             with locked(board_dir):
                 log = read_log(board_dir)
                 b = fold(log, board_dir.name)
-                events = EVENT_COMMANDS[command](ctx, b, args)
-                append(board_dir, log, events)
+                events = append(board_dir, log, EVENT_COMMANDS[command](ctx, b, args))
             for event in events:
                 if not ctx.quiet:
                     out(f"{event['seq']} {event['at']} {summary_line(event)}")
@@ -2484,9 +2894,8 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
         if command == "undo":
             with locked(board_dir):
                 log = read_log(board_dir)
-                events = cmd_undo(ctx, fold(log, board_dir.name), args, log)
-                append(board_dir, log, events)
-            out(f"{events[0]['seq']} {events[0]['at']} undo {args.seq}")
+                events = append(board_dir, log, cmd_undo(ctx, fold(log, board_dir.name), args, log))
+            out(f"{events[-1]['seq']} {events[-1]['at']} undo {args.seq}")
             auto_render(ctx)
             return 0
         if command == "sync":
@@ -2498,7 +2907,8 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
         log = read_log(board_dir)
         for problem in log.problems:
             err(f"warning: {problem}")
-        b = fold(log, board_dir.name)
+        # only the commands that read the board fold it (and so write its cache): never import, a dry run too
+        b = fold(log, board_dir.name, board_dir) if command in ("status", "graph", "render") else None
         if command == "status":
             return cmd_status(ctx, b, args)
         if command == "graph":
@@ -2515,6 +2925,7 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
                     publish["out"] = str(target)
                     write_json(board_dir / PUBLISH, publish)
             attach_session(env, ctx.session, board_dir, now)
+            set_owner(board_dir, ctx.session)
             line = publish_line(board_dir, b)
             out(line or f"rendered {target} ({size // 1024} KB, seq {b.seq}); published")
             return 0
