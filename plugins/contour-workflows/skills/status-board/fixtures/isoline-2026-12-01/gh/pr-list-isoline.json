@@ -1,0 +1,44 @@
+[
+ {
+  "createdAt": "2026-11-25T23:08:42Z",
+  "headRefName": "feature/foundation",
+  "mergeCommit": {
+   "oid": "2bca338741adffd130fc976a92a437482e6ae280"
+  },
+  "mergedAt": "2026-11-26T02:50:55Z",
+  "number": 1,
+  "state": "MERGED",
+  "title": "feat: Isoline foundation \u2014 decoder, validator, reference interpreter, Wasm 2.0 scalar spec suite"
+ },
+ {
+  "createdAt": "2026-11-29T09:05:22Z",
+  "headRefName": "feature/component-model",
+  "mergeCommit": {
+   "oid": "b536e2cc23be05ddd5df41a27b38eb2d6242f442"
+  },
+  "mergedAt": "2026-12-01T09:49:07Z",
+  "number": 22,
+  "state": "MERGED",
+  "title": "feat: Isoline P11 \u2014 component model (synchronous)"
+ },
+ {
+  "createdAt": "2026-11-29T14:13:07Z",
+  "headRefName": "feature/fast-interpreter",
+  "mergeCommit": {
+   "oid": "2ae624eae5599ddb09c0fba792bf4c8543b7a4c2"
+  },
+  "mergedAt": "2026-11-29T19:58:48Z",
+  "number": 23,
+  "state": "MERGED",
+  "title": "feat: Isoline P4 \u2014 fast interpreter, faster than WAMR on every shipped build"
+ },
+ {
+  "createdAt": "2026-11-30T22:07:24Z",
+  "headRefName": "feature/compiler-x86-64",
+  "mergeCommit": null,
+  "mergedAt": null,
+  "number": 32,
+  "state": "OPEN",
+  "title": "feat(compiler): optimizing x86-64 compiler (phase 5)"
+ }
+]

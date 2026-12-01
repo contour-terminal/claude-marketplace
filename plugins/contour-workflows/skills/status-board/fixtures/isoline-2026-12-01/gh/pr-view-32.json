@@ -1,0 +1,31 @@
+{
+ "state": "OPEN",
+ "mergedAt": null,
+ "mergeCommit": null,
+ "statusCheckRollup": [
+  {
+   "status": "IN_PROGRESS",
+   "conclusion": ""
+  },
+  {
+   "status": "IN_PROGRESS",
+   "conclusion": ""
+  },
+  {
+   "status": "IN_PROGRESS",
+   "conclusion": ""
+  },
+  {
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS"
+  },
+  {
+   "status": "IN_PROGRESS",
+   "conclusion": ""
+  },
+  {
+   "status": "IN_PROGRESS",
+   "conclusion": ""
+  }
+ ]
+}

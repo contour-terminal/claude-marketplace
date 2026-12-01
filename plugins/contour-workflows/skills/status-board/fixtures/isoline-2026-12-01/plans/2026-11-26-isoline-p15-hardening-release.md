@@ -1,0 +1,1 @@
+Moved (2026-11-27, P15 plan review C1): see `2026-11-26-isoline-p15a-fuzzing-for-m-contour.md` (the M-Contour fuzzing gate) and `2026-11-26-isoline-p15b-hardening-release.md` (the rest of 1.0 hardening and the release).

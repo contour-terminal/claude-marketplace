@@ -41,6 +41,7 @@ if hasattr(time, "tzset"):
 
 import board as bd  # noqa: E402
 import page  # noqa: E402
+import importer  # noqa: E402
 
 NOW = datetime.datetime(2026, 12, 1, 17, 10, 0)
 PAGE_BUDGET = 150 * 1024
@@ -598,6 +599,103 @@ try:
     has("sync reads only the new tail", "task.start P7.3", out)
     has("... one event", "sync: 1 event\n", out)
 
+    # =============================================================================================
+    # Import: the acceptance fixture (design §11, §12)
+    # =============================================================================================
+
+    acc = tmp / "acceptance"
+    shutil.copytree(ACCEPTANCE, acc)
+    fixed = t("2026-12-01 16:00:00").timestamp()
+    for path in acc.rglob("*"):
+        os.utime(path, (fixed, fixed))
+    (fake / "gh").write_text(
+        "#!/bin/sh\ncase \"$1 $2\" in\n"
+        f"  \"pr list\") cat {acc}/gh/pr-list-isoline.json ;;\n"
+        f"  \"pr view\") cat {acc}/gh/pr-view-$3.json ;;\n  *) exit 1 ;;\nesac\n", encoding="utf-8")
+    irepo = tmp / "irepo"
+    irepo.mkdir()
+    git("init", "-q", cwd=irepo)
+    iclock = Clock(NOW)
+    ienv = {**env, "STATUS_BOARD_STATE": str(tmp / "istate")}
+    run(["-C", str(irepo), "init", "isoline", "--title", "Isoline, toward an engine at least as fast as Wasmtime", "--repo", "isoline"], iclock, ienv)
+    import_argv = ["-C", str(irepo), "import", "--plans", str(acc / "plans"), "--match", "isoline-*",
+                   "--discover", str(acc / "projects"), "--status", str(acc / "STATUS.md"),
+                   "--times", str(acc / "times.jsonl"), "--gh", "contour-terminal/isoline"]
+    istore = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=irepo)) / "status-board" / "isoline"
+    rc, dry, err = run(import_argv + ["--dry-run"], iclock, ienv)
+    ok("import --dry-run writes nothing", (0, 1), (rc, bd.read_log(istore).seq))
+    rc, report, err = run(import_argv, iclock, ienv)
+    ok("import exits 0", (0, ""), (rc, err))
+    ok("the dry run reports what the run appends", dry.splitlines()[0].split(" would")[0], report.splitlines()[0].split(" appended")[0])
+    b = bd.derive(bd.fold(bd.read_log(istore), "isoline"), NOW)
+    ok("P7 16/20", (16, 20), bd.counts(b, b.phases["P7"]))
+    ok("P7.19 blocked on P5", ("blocked", ["P5"]), (b.tasks["P7.19"].state, [bl.target for bl in b.live_on.get("P7.19", [])]))
+    ok("P19 ready", "ready", b.phases["P19"].state)
+    p19_12 = [bl for bl in b.all_blockers if bl.holder == "P19.12"]
+    ok("P19.12 unblocked by the P11 land at 12-01 10:49:20", [("P11", t("2026-12-01 10:49:20"))], [(bl.target, bl.cleared) for bl in p19_12])
+    ok("P1 landed, every task done with prov inferred", ("landed", 11, {"inferred"}),
+       (b.phases["P1"].state, sum(1 for r in b.phases["P1"].tasks if b.tasks[r].state == "done"),
+        {b.tasks[r].end.prov for r in b.phases["P1"].tasks}))
+    ok("P1 lands at the PR's merge time (gh)", (t("2026-11-26 03:50:55"), "gh"), (b.phases["P1"].landed.at, b.phases["P1"].landed.prov))
+    has("P5.20 → P5.17 in the id map", "P5.20 → P5.17", report)
+    ok("P12 blocked on P7 (STATUS.md row)", ("blocked", "P7"), (b.phases["P12"].state, b.phases["P12"].waits_on[0].target))
+    has("P15 skipped as superseded", "plan 2026-11-26-isoline-p15-hardening-release.md superseded by P15a, P15b? (skipped)", report)
+    ok("P14 and P17 split by their roadmap rows", (True, True), ("P14" in b.phases, "P17" in b.phases))
+    gaps = [f"{g.ref} {g.text}" for g in b.gaps.values()]
+    ok("the could-not-infer list", [
+        "P15 plan 2026-11-26-isoline-p15-hardening-release.md superseded by P15a, P15b? (skipped)",
+        "P9 depends on \"migration session's out-of-process-everywhere work\" — kept as ext: (map it to a pr: target?)",
+        "P5.4 log task \"Task 2a: lease, dispatch rows, view structs, prepareInstance\" — no plan task 2a; mapped to extra P5.log-4",
+        "P5.9 log task \"Task 2b: views wired to P4's memory generation\" — no plan task 2b; mapped to extra P5.log-9",
+        "P5 ledger names Task 2a (start): P5's plan has no task 2a — isoline-p05/…/progress.md:7",
+        "P5 ledger names Task 2b (start): P5's plan has no task 2b — isoline-p05/…/progress.md:26",
+    ], gaps)
+    ok("decisions from STATUS.md, rulings, ledgers and cross-plan notes", True, len(b.decisions) > 40)
+    ok("follow-ups from STATUS.md", 4, len(b.followups))
+    count = bd.read_log(istore).seq
+    rc, again, _ = run(import_argv, iclock, ienv)
+    has("a second import appends 0 events", "import: 0 events appended", again)
+    ok("... and the store did not grow", count, bd.read_log(istore).seq)
+    ok("the 1.x STATUS.md and time log are archived beside the store", [True, True],
+       [(istore / "archive" / name).is_file() for name in ("STATUS.md", "times.jsonl")])
+    p7_ledger = next((acc / "projects" / "isoline-p07").rglob("progress.md"))
+    ok("P7.10's done time is an estimate before", "estimate", b.tasks["P7.10"].end.prov)
+    with p7_ledger.open("a", encoding="utf-8") as f:
+        f.write("2026-11-29 12:30:00 Task 10: complete (stamped by the acceptance test)\n")
+    rc, third, _ = run(import_argv, iclock, ienv)
+    has("a new ledger done line appends exactly 1 event", "import: 1 event appended", third)
+    has("... and upgrades 1 estimate", "upgraded estimates: 1", third)
+    b = bd.derive(bd.fold(bd.read_log(istore), "isoline"), NOW)
+    ok("P7.10 now carries the ledger's time", (t("2026-11-29 12:30:00"), "ledger"), (b.tasks["P7.10"].end.at, b.tasks["P7.10"].end.prov))
+    rc, out, _ = run(["-C", str(irepo), "import", "--ack", "1"], iclock, ienv)
+    b = bd.derive(bd.fold(bd.read_log(istore), "isoline"), NOW)
+    ok("import --ack dismisses a gap", (0, True), (rc, b.gaps["1"].acked))
+    rc, out, _ = run(["-C", str(irepo), "check", "--json"], iclock, ienv)
+    ok("an import records the ledgers it read: no drift after it", False, "S2" in {s["code"] for s in json.loads(out)["signals"]})
+
+    # lanes.toml
+    lanes = importer.parse_toml('[P13]\nrepo = "core-cpp"  # gh key\nbranch = "feature/x"\nledgers = ["a", "b"]\n[P5]\nlanding_pr = "isoline#32"\n')
+    ok("lanes.toml subset", {"P13": {"repo": "core-cpp", "branch": "feature/x", "ledgers": ["a", "b"]}, "P5": {"landing_pr": "isoline#32"}}, lanes)
+
+    # =============================================================================================
+    # The page, rendered from the migrated fixture
+    # =============================================================================================
+
+    html_text = page.render(bd.fold(bd.read_log(istore), "isoline"), NOW)
+    size = len(html_text.encode())
+    ok(f"page size {size // 1024} KB is within the {PAGE_BUDGET // 1024} KB budget", True, size <= PAGE_BUDGET)
+    parser = check_page(html_text, "fixture page", bd.read_log(istore).hash, ("p7", "p7-t6", "p19", "p1", "decisions", "followups", "gaps"))
+    has("P19's row says what unblocked it", "T12 unblocked by P11 merge · 10:49", html_text)
+    has("P7.19's row says its clock stopped", "(clock stopped)", html_text)
+    has("P1's tasks have no time", ">no time<", html_text)
+    golden = ACCEPTANCE / "rows.golden"
+    rows_text = "\n".join(parser.rows) + "\n"
+    if os.environ.get("STATUS_BOARD_UPDATE_GOLDEN"):
+        golden.write_text(rows_text, encoding="utf-8")
+    ok("the collapsed rows match the golden snapshot", golden.read_text(encoding="utf-8") if golden.exists() else None, rows_text)
+    (tmp / "page.html").write_text(html_text, encoding="utf-8")
+    if os.environ.get("STATUS_BOARD_KEEP_PAGE"):
+        shutil.copy(tmp / "page.html", os.environ["STATUS_BOARD_KEEP_PAGE"])
 except StopIteration:
     pass
 finally:
@@ -622,6 +720,7 @@ ok("hooks.json wires the four modes", wanted, found)
 
 SOURCES = [HERE / "board.py", Path(__file__).resolve()]
 SOURCES.append(HERE / "page.py")
+SOURCES.append(HERE / "importer.py")
 for source in SOURCES:
     try:
         ast.parse(source.read_text(encoding="utf-8"), feature_version=(3, 9))
