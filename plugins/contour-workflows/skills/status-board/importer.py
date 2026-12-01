@@ -54,6 +54,9 @@ LANE_PAUSE = re.compile(r"\b(?:lane|phase) paused until\b", re.I)
 PER_TASK_WAIT = re.compile(r"Task ([\w-]+) \((?:after|waits? on) (P\d+[a-z]?(?:[.-][\w]+)?) merges?\)")
 HANDOVER = re.compile(r"\b(HANDOVER|handover|PAUSED|paused)\b")
 SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
+# The answer to a gh query the dry pass before the lock did not make: unknown, never a failure. The next
+# import asks it.
+NOT_ASKED = object()
 # A 1.x log title names its plan task up front: "Task 17: …", "P19a Task 1: …", "Preflight + Task 1: …";
 # "Rebase onto P4's Task 8 head" names someone else's.
 TITLE_TASK = re.compile(r"^(?:(?:P\d+[a-z]?|Pre-?flight \+)\s+)?Task ([\w-]+)\b", re.I)
@@ -497,7 +500,8 @@ class Importer:
         data = path.read_bytes()
         # sync goes on from what was read here: a line appended while the import runs is the next sync's
         self.ledger_reads[str(path)] = {"size": data.rfind(b"\n") + 1, "bytes": len(data), "mtime": stat.st_mtime}
-        raw = data.decode("utf-8", "replace").splitlines()
+        # a last line without its newline is still being written: the next sync reads it whole
+        raw = data[: data.rfind(b"\n") + 1].decode("utf-8", "replace").splitlines()
         entries = bd.read_ledger(order, list(enumerate(raw, 1)))
         parsed = [entry.line for entry in entries]
         mtime = mtime_of(path)
@@ -826,6 +830,9 @@ class Importer:
             key_repo = slug.split("/", 1)[1]
             data = self.gh(["pr", "list", "-R", slug, "--state", "all", "--limit", "500", "--json",
                                "number,title,headRefName,createdAt,mergedAt,mergeCommit,state"])
+            if data is NOT_ASKED:
+                self.notes.append(f"gh: the PRs of {slug} were not listed before the lock; the next import lists them")
+                continue
             if not isinstance(data, list):
                 self.gap(None, f"gh: cannot list the PRs of {slug}")
                 continue
@@ -869,7 +876,8 @@ class Importer:
                     self.emit("phase.set", phase.id, {"pr": key}, f"gh:{key}:phase:{phase.id}")
                 self.emit("phase.land", phase.id, {"pr": key, "commit": commit}, f"gh:{key}:merged", at=merged, prov="gh")
             elif not contained:
-                self.gap(phase.id, what)
+                if what:
+                    self.gap(phase.id, what)
             else:
                 self.notes.append(f"{phase.id}: PR {key} lands {what}, not the phase")
                 for task_id in contained:
@@ -913,6 +921,9 @@ class Importer:
         if not contained and not units and not started:
             return None, ""  # nothing says the phase had begun: the PR is its landing
         view = self.gh(["pr", "view", str(number), "-R", slug, "--json", "body,commits"])
+        if view is NOT_ASKED:
+            self.notes.append(f"{phase.id}: PR {key} was not read before the lock; the next import reads it")
+            return [], ""
         view = view if isinstance(view, dict) else {}
         if not PR_PARTIAL.search(pr.get("title", "")):
             # the body's summary, by its first name only: what follows cites other units and tasks
@@ -1082,7 +1093,7 @@ def run(ctx: bd.Context, args) -> int:
     with bd.locked(ctx.board_dir):
         log = bd.read_log(ctx.board_dir)
         before = bd.fold(log)
-        importer = Importer(ctx, log, args, lambda argv: answers.get(tuple(argv)))
+        importer = Importer(ctx, log, args, lambda argv: answers.get(tuple(argv), NOT_ASKED))
         importer.run()
         events = importer.ordered()
         if not args.dry_run:

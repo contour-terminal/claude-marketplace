@@ -491,7 +491,8 @@ def kept_anchors(b: bd.Board, tasks: list[bd.Task]) -> str:
 
 
 def tasks_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
-    """The open tasks in full; done and dropped ones only as a count."""
+    """A running phase's open tasks in full; any other phase's as a count and the next task's title (its
+    row already says what holds it). Done and dropped ones only as a count."""
     tasks = [b.tasks[r] for r in phase.tasks]
     if not tasks:
         return ""
@@ -502,6 +503,12 @@ def tasks_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
         done = sum(1 for t in closed if t.state == "done")
         dropped = f" · ✕ {len(closed) - done} dropped" if len(closed) > done else ""
         head = f'<li class="earlier">✓ {done} done{dropped}{kept_anchors(b, closed)}</li>'
+    if phase.state != "running":
+        if rest:
+            nxt = rest[0]
+            head += (f'<li class="earlier">○ {len(rest)} to go · next: {e(nxt.id if not nxt.extra else "+")} '
+                     f'{e(nxt.title or nxt.id)}{kept_anchors(b, rest)}</li>')
+        return f'<ol class="tasks">{head}</ol>'
     items, i = [], 0
     while i < len(rest):
         key = blocked_by(b, rest[i])

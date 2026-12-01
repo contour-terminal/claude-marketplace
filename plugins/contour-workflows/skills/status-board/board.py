@@ -19,6 +19,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -356,7 +357,6 @@ def append(board_dir: Path, log: Log, events: list[dict]) -> list[dict]:
     try:
         keep, lost = _torn_tail(fd)
         if lost:
-            os.ftruncate(fd, keep)
             events = [torn_gap(log, lost, events[0]), *events]
         seq = log.seq
         lines = []
@@ -367,6 +367,8 @@ def append(board_dir: Path, log: Log, events: list[dict]) -> list[dict]:
             if len(line.encode()) > LINE_LIMIT:
                 raise Refused(f"event too long ({len(line)} bytes); shorten its text")
             lines.append(line + "\n")
+        if lost:  # only once every line is known to fit: a refused append leaves the torn bytes to the next
+            os.ftruncate(fd, keep)
         data = memoryview("".join(lines).encode())
         while data:
             data = data[os.write(fd, data):]
@@ -1008,10 +1010,17 @@ def _decode(value):
     raise ValueError("not a cached value")
 
 
+@functools.lru_cache(maxsize=None)
+def code_version() -> str:
+    """This board.py's own hash: a fold cached by other code is not this code's fold, schema or not."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+
+
 def read_cache(board_dir: Path, log: Log, name: str) -> Board | None:
     entry = read_json(board_dir / STATE, {})
-    if not isinstance(entry, dict) or (entry.get("schema"), entry.get("length"), entry.get("hash"), entry.get("name")) != (
-            SCHEMA, log.length, log.hash, name):
+    key = (entry.get("schema"), entry.get("code"), entry.get("length"), entry.get("hash"), entry.get("name")) \
+        if isinstance(entry, dict) else None
+    if key != (SCHEMA, code_version(), log.length, log.hash, name):
         return None
     try:
         board = _decode(entry["board"])
@@ -1024,7 +1033,7 @@ def write_cache(board_dir: Path, log: Log, name: str, b: Board) -> None:
     """Best effort: a cache that cannot be written is simply not there."""
     with contextlib.suppress(OSError):
         tmp = board_dir / f".{STATE}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps({"schema": SCHEMA, "length": log.length, "hash": log.hash, "name": name,
+        tmp.write_text(json.dumps({"schema": SCHEMA, "code": code_version(), "length": log.length, "hash": log.hash, "name": name,
                                    "board": _encode(b)}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, board_dir / STATE)
 
@@ -1065,6 +1074,60 @@ def _ci_met(b: Board, value: str) -> tuple[datetime.datetime | None, str]:
     return (pr.at, f"CI {value} green") if pr and pr.ci == "green" else (None, "")
 
 
+def _ci_query(b: Board, run_id: str) -> list[str] | str:
+    repo = next(iter(b.repos.values()), None) if "/" not in run_id else run_id.rsplit("/", 1)[0]
+    return ["run", "view", run_id.rsplit("/", 1)[-1], *(["-R", repo] if repo else []), "--json", "status,conclusion,updatedAt"]
+
+
+def _pr_query(b: Board, key: str) -> list[str] | str:
+    repo_key, _, number = key.partition("#")
+    slug = repo_slug(b, repo_key)
+    if not slug or not number.isdigit():
+        return f"gh: no repository for {key}; board.py set --repos {repo_key}=owner/repo"
+    return ["pr", "view", number, "-R", slug, "--json", "state,mergedAt,mergeCommit,statusCheckRollup"]
+
+
+def _ci_events(ctx: Context, b: Board, key: str, data: dict, phases: list[Phase]) -> list[dict]:
+    old = b.prs.get(key)
+    state = ci_state([data])
+    if old is not None and old.ci == state:
+        return []
+    return [envelope("pr.state", key, {"ci": state}, ctx.now,
+                     at=from_utc_iso(data.get("updatedAt")) or ctx.now, by="sync:gh", prov="gh")]
+
+
+def _pr_events(ctx: Context, b: Board, key: str, data: dict, phases: list[Phase]) -> list[dict]:
+    old = b.prs.get(key)
+    events = []
+    state = (data.get("state") or "").lower() or None
+    ci = ci_state(data.get("statusCheckRollup"))
+    merged = from_utc_iso(data.get("mergedAt"))
+    commit = (data.get("mergeCommit") or {}).get("oid")
+    if old is None or (old.state, old.ci) != (state, ci):
+        payload = {"state": state, "ci": ci}
+        if merged:
+            payload["merged_at"] = when(merged)
+        if commit:
+            payload["commit"] = commit[:12]
+        events.append(envelope("pr.state", key, payload, ctx.now, at=merged or ctx.now, by="sync:gh", prov="gh"))
+    if state == "merged" and merged:
+        for phase in phases:
+            src = f"gh:{key}:merged"
+            if src not in b.sources:
+                events.append(envelope("phase.land", phase.id, {"pr": key, "commit": (commit or "")[:12]},
+                                       ctx.now, at=merged, by="sync:gh", prov="gh", src=src))
+    return events
+
+
+@dataclasses.dataclass(frozen=True)
+class GhSource:
+    """How `sync --gh` reads one kind of target from GitHub. Its pr.state key is `prefix` + the value."""
+    prefix: str
+    query: Callable[[Board, str], list[str] | str]  # the gh argv that reads a value, or why there is none
+    label: str                                       # how a failed read names the key ("{key}", "{value}")
+    events: Callable[[Context, Board, str, dict, list[Phase]], list[dict]]  # the events an answer makes
+
+
 @dataclasses.dataclass(frozen=True)
 class TargetKind:
     """One kind of blocker target: how it is spelled, phrased, met, checked and fetched."""
@@ -1074,7 +1137,7 @@ class TargetKind:
     link: str | None                 # where that phrase links, if anywhere on the page
     met: Callable[[Board, str], tuple]  # when it was met, and by what; (None, "") while it is not
     exists: Callable[[Board, str], bool]
-    gh_key: Callable[[str], str] | None = None  # the pr.state key `sync --gh` asks GitHub about
+    gh: GhSource | None = None       # how `sync --gh` asks GitHub about it, if it does
 
 
 def _named(b: Board, value: str) -> bool:
@@ -1084,8 +1147,10 @@ def _named(b: Board, value: str) -> bool:
 # Every target kind, one row each (design §3.4). Bare ids are tried in this order: a task before a phase;
 # anything else is "ext".
 TARGET_KINDS: dict[str, TargetKind] = {
-    "pr": TargetKind(True, None, "PR {value}", None, _pr_met, _named, gh_key=lambda value: value),
-    "ci": TargetKind(True, None, "CI run {short}", None, _ci_met, _named, gh_key=lambda value: f"ci:{value}"),
+    "pr": TargetKind(True, None, "PR {value}", None, _pr_met, _named,
+                     gh=GhSource("", _pr_query, "{key}", _pr_events)),
+    "ci": TargetKind(True, None, "CI run {short}", None, _ci_met, _named,
+                     gh=GhSource("ci:", _ci_query, "run {value}", _ci_events)),
     "owner": TargetKind(True, None, "you: {value}", None, _never_met, _named),
     "ext": TargetKind(True, None, "{value}", None, _never_met, _named),
     "task": TargetKind(False, TASK_REF, "{phase} · {task}", "{anchor}", _task_met, lambda b, value: value in b.tasks),
@@ -1970,17 +2035,6 @@ def record_publish(board_dir: Path, path: Path, url: str | None, now: datetime.d
     return publish
 
 
-def set_owner(board_dir: Path, session: str | None, wait: bool = True) -> None:
-    """The session that renders the page owns it: only the owner is held at Stop (design §7)."""
-    if not session:
-        return
-    with locked(board_dir, wait):
-        publish = read_json(board_dir / PUBLISH, {})
-        if publish.get("owner") != session:
-            publish["owner"] = session
-            write_json(board_dir / PUBLISH, publish)
-
-
 # =================================================================================================
 # Sync: ledgers and GitHub (design §4.3)
 # =================================================================================================
@@ -2089,23 +2143,22 @@ def gh_wanted(b: Board) -> dict[str, list[Phase]]:
             wanted.setdefault(phase.pr, []).append(phase)
     for blocker in all_blockers(b):
         kind, value = parse_target(blocker.target)
-        key_of = TARGET_KINDS[kind].gh_key
-        if key_of is not None and satisfied_at(b, blocker.target)[0] is None:
-            wanted.setdefault(key_of(value), [])
+        source = TARGET_KINDS[kind].gh
+        if source is not None and satisfied_at(b, blocker.target)[0] is None:
+            wanted.setdefault(source.prefix + value, [])
     return wanted
+
+
+def gh_source(key: str) -> GhSource:
+    """The row a pr.state key belongs to: the longest GhSource prefix it starts with."""
+    sources = sorted((k.gh for k in TARGET_KINDS.values() if k.gh is not None), key=lambda g: -len(g.prefix))
+    return next(g for g in sources if key.startswith(g.prefix))
 
 
 def gh_query(b: Board, key: str) -> list[str] | str:
     """The gh arguments that read `key`, or why there are none."""
-    if key.startswith("ci:"):
-        run_id = key[3:]
-        repo = next(iter(b.repos.values()), None) if "/" not in run_id else run_id.rsplit("/", 1)[0]
-        return ["run", "view", run_id.rsplit("/", 1)[-1], *(["-R", repo] if repo else []), "--json", "status,conclusion,updatedAt"]
-    repo_key, _, number = key.partition("#")
-    slug = repo_slug(b, repo_key)
-    if not slug or not number.isdigit():
-        return f"gh: no repository for {key}; board.py set --repos {repo_key}=owner/repo"
-    return ["pr", "view", number, "-R", slug, "--json", "state,mergedAt,mergeCommit,statusCheckRollup"]
+    source = gh_source(key)
+    return source.query(b, key[len(source.prefix):])
 
 
 def fetch_gh(b: Board) -> dict[str, object | None]:
@@ -2122,6 +2175,7 @@ def gh_events(ctx: Context, b: Board, fetched: dict[str, object | None]) -> tupl
     """The events GitHub's answers make, judged against `b` (folded under the lock: dedupe happens here)."""
     events, problems = [], []
     for key, phases in gh_wanted(b).items():
+        source = gh_source(key)
         query = gh_query(b, key)
         if isinstance(query, str):
             problems.append(query)
@@ -2130,32 +2184,9 @@ def gh_events(ctx: Context, b: Board, fetched: dict[str, object | None]) -> tupl
             continue  # wanted only since the fetch; the next sync asks
         data = fetched[key]
         if not isinstance(data, dict):
-            problems.append(f"gh: cannot read {'run ' + key[3:] if key.startswith('ci:') else key}")
+            problems.append(f"gh: cannot read {source.label.format(key=key, value=key[len(source.prefix):])}")
             continue
-        old = b.prs.get(key)
-        if key.startswith("ci:"):
-            state = ci_state([data])
-            if old is None or old.ci != state:
-                events.append(envelope("pr.state", key, {"ci": state}, ctx.now,
-                                       at=from_utc_iso(data.get("updatedAt")) or ctx.now, by="sync:gh", prov="gh"))
-            continue
-        state = (data.get("state") or "").lower() or None
-        ci = ci_state(data.get("statusCheckRollup"))
-        merged = from_utc_iso(data.get("mergedAt"))
-        commit = (data.get("mergeCommit") or {}).get("oid")
-        if old is None or (old.state, old.ci) != (state, ci):
-            payload = {"state": state, "ci": ci}
-            if merged:
-                payload["merged_at"] = when(merged)
-            if commit:
-                payload["commit"] = commit[:12]
-            events.append(envelope("pr.state", key, payload, ctx.now, at=merged or ctx.now, by="sync:gh", prov="gh"))
-        if state == "merged" and merged:
-            for phase in phases:
-                src = f"gh:{key}:merged"
-                if src not in b.sources:
-                    events.append(envelope("phase.land", phase.id, {"pr": key, "commit": (commit or "")[:12]},
-                                           ctx.now, at=merged, by="sync:gh", prov="gh", src=src))
+        events += source.events(ctx, b, key, data, phases)
     return events, problems
 
 
@@ -2278,8 +2309,10 @@ def sessions_path(env: dict) -> Path:
     return state_dir(env) / "sessions.json"
 
 
-def attach_session(env: dict, session: str | None, board_dir: Path, now: datetime.datetime, wait: bool = True) -> None:
-    """Record `session` as watching `board_dir`: a read-modify-write of sessions.json under its own lock."""
+def attach_session(env: dict, session: str | None, board_dir: Path, now: datetime.datetime, wait: bool = True,
+                   by: str = "controller") -> None:
+    """Record `session` as watching `board_dir`, writing as `by`: a read-modify-write of sessions.json under
+    its own lock. A lane session (`by` lane) watches, but never comes to own the page."""
     if not session:
         return
     path = sessions_path(env)
@@ -2290,7 +2323,7 @@ def attach_session(env: dict, session: str | None, board_dir: Path, now: datetim
         for key in stale:
             sessions.pop(key)
         publish = read_json(board_dir / PUBLISH, {})
-        sessions[session] = {"board_dir": str(board_dir), "out_path": publish.get("out"), "last_seen": when(now)}
+        sessions[session] = {"board_dir": str(board_dir), "out_path": publish.get("out"), "last_seen": when(now), "by": by}
         write_json(path, sessions)
 
 
@@ -2310,6 +2343,16 @@ def attached_board(env: dict, session: str | None, now: datetime.datetime) -> Pa
 SHELL_OPERATORS = frozenset({"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "{", "}", "!"})
 PYTHON = re.compile(r"^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$")
 ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+EXPANSION = re.compile(r"^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$")
+# Programs that run the command after them, and their options that take a value: `env -u X python3 board.py`.
+COMMAND_PREFIXES: dict[str, frozenset] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+    "command": frozenset(), "exec": frozenset({"-a"}), "nohup": frozenset(), "nice": frozenset({"-n"}),
+}
+# python's own options: those that take a value, and those after which no script file follows.
+PYTHON_VALUED = frozenset({"-X", "-W", "-Q"})
+PYTHON_NO_SCRIPT = frozenset({"-c", "-m", "-"})
 # board.py's global options that take a value: skipped when looking for the command word.
 VALUED_OPTIONS = frozenset({"-C", "--board", "--at", "--commit"})
 
@@ -2318,7 +2361,7 @@ VALUED_OPTIONS = frozenset({"-C", "--board", "--at", "--commit"})
 class Invocation:
     """One simple command of a Bash line that runs board.py itself."""
     args: list[str]         # the words after board.py
-    assignments: dict       # VAR=value words before it
+    assignments: dict       # VAR=value words before it (and env's)
 
     @property
     def command(self) -> str | None:
@@ -2333,34 +2376,104 @@ class Invocation:
         return None
 
 
-def board_invocations(command: str) -> list[Invocation]:
-    """The simple commands whose program is board.py: argv[0] is board.py, or argv[0] is python and argv[1]
-    is board.py. A command that only mentions board.py (grep, cat, echo, an editor) is none of them."""
-    out = []
-    for text in command.splitlines() or [command]:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        try:
-            words = list(lexer)
-        except ValueError:
+def shell_text(command: str) -> str:
+    """`command` as one line for shlex: backslash-newlines joined, comments cut (a '#' that starts a word,
+    outside quotes), and every other unquoted newline a ';'."""
+    out: list[str] = []
+    quote = None
+    i = 0
+    while i < len(command):
+        c = command[i]
+        nxt = command[i + 1] if i + 1 < len(command) else ""
+        if c == "\\" and quote != "'" and nxt:
+            if nxt != "\n":
+                out.append(c + nxt)
+            i += 2
             continue
-        simple: list[list[str]] = [[]]
-        for word in words:
-            if word in SHELL_OPERATORS:
-                simple.append([])
-            else:
-                simple[-1].append(word)
-        for argv in simple:
-            assignments = {}
-            while argv and ASSIGNMENT.match(argv[0]):
-                key, _, value = argv.pop(0).partition("=")
+        if quote:
+            quote = None if c == quote else quote
+            out.append(c)
+        elif c in "\"'":
+            quote = c
+            out.append(c)
+        elif c == "#" and (not out or out[-1][-1] in " \t;&|()"):
+            while i < len(command) and command[i] != "\n":
+                i += 1
+            continue
+        else:
+            out.append(" ; " if c == "\n" else c)
+        i += 1
+    return "".join(out)
+
+
+def _program(argv: list[str], assignments: dict) -> list[str] | None:
+    """The words after board.py when `argv` (its assignments taken) runs it, through env/time/… prefixes
+    and python's options; None when it does not."""
+    while argv and Path(argv[0]).name in COMMAND_PREFIXES:
+        valued = COMMAND_PREFIXES[Path(argv[0]).name]
+        argv = argv[1:]
+        while argv and (argv[0].startswith("-") or ASSIGNMENT.match(argv[0])):
+            word = argv.pop(0)
+            if ASSIGNMENT.match(word):
+                key, _, value = word.partition("=")
                 assignments[key] = value
-            names = [Path(word).name for word in argv[:2]]
-            if names[:1] == ["board.py"]:
-                out.append(Invocation(argv[1:], assignments))
-            elif len(names) == 2 and PYTHON.match(names[0]) and names[1] == "board.py":
-                out.append(Invocation(argv[2:], assignments))
+            elif word in valued and argv:
+                argv.pop(0)
+    if argv and Path(argv[0]).name == "board.py":
+        return argv[1:]
+    if not argv or not PYTHON.match(Path(argv[0]).name):
+        return None
+    rest = argv[1:]
+    while rest and rest[0].startswith("-"):
+        word = rest.pop(0)
+        if word in PYTHON_NO_SCRIPT:
+            return None
+        if word in PYTHON_VALUED and rest:
+            rest.pop(0)
+    return rest[1:] if rest and Path(rest[0]).name == "board.py" else None
+
+
+def board_invocations(command: str) -> list[Invocation]:
+    """The simple commands whose program is board.py: argv[0] is board.py, or python with board.py as its
+    script, behind any env/time/nice prefix. `$B` and `${B}` resolve against the assignments the same
+    command made before (SKILL.md's `B="python3 …/board.py"`). A command that only mentions board.py
+    (grep, cat, echo, an editor) is none of them."""
+    lexer = shlex.shlex(shell_text(command), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return []
+    simple: list[list[str]] = [[]]
+    for word in words:
+        if word in SHELL_OPERATORS:
+            simple.append([])
+        else:
+            simple[-1].append(word)
+    variables: dict[str, str] = {}
+    out = []
+    for argv in simple:
+        if argv and argv[0] == "export":
+            argv = argv[1:]
+            if all(ASSIGNMENT.match(w) for w in argv):
+                variables.update(w.partition("=")[::2] for w in argv)
+                continue
+        assignments = {}
+        while argv and ASSIGNMENT.match(argv[0]):
+            key, _, value = argv.pop(0).partition("=")
+            assignments[key] = value
+        if not argv:
+            variables.update(assignments)  # `B=…` alone sets a shell variable for the commands after it
+            continue
+        expanded = []
+        for word in argv:
+            m = EXPANSION.match(word)
+            name = m and (m.group(1) or m.group(2))
+            expanded += variables[name].split() if name in variables else [word]
+        args = _program(expanded, assignments)
+        if args is not None:
+            out.append(Invocation(args, assignments))
     return out
 
 
@@ -2433,21 +2546,37 @@ def calm(env: dict, session: str | None) -> None:
         (state_dir(env) / "busy" / hashlib.sha1(str(session).encode()).hexdigest()[:20]).unlink()
 
 
+def tool_failed(payload: dict) -> bool:
+    """Whether the tool call the hook reports failed: an error flag, a non-zero exit code, or an error."""
+    response = payload.get("tool_response")
+    if not isinstance(response, dict):
+        return False
+    if response.get("is_error") or response.get("isError") or response.get("interrupted") or response.get("error"):
+        return True
+    return any(response.get(key) not in (None, 0) for key in ("exit_code", "exitCode", "returnCode", "return_code"))
+
+
+def lane_session(env: dict, session: str | None) -> bool:
+    """A lane session: STATUS_BOARD_BY=lane in its environment, or in the board.py command that attached it."""
+    if env.get("STATUS_BOARD_BY") == "lane":
+        return True
+    return bool(session) and read_json(sessions_path(env), {}).get(session, {}).get("by") == "lane"
+
+
 def hook_post_bash(payload: dict, env: dict, now: datetime.datetime, out) -> None:
-    """Attach the session to the board a board.py command used; a `render` makes it the page's owner."""
+    """Attach the session to the board a board.py command used. Ownership is the publish's (post-artifact)."""
     session = payload.get("session_id")
     command = (payload.get("tool_input") or {}).get("command") or ""
-    if "board.py" not in command:  # the cheap test first: most commands never get past it
+    if "board.py" not in command or tool_failed(payload):  # the cheap test first: most commands never get past it
         return
     cwd = Path(payload.get("cwd") or os.getcwd())
     for invocation in board_invocations(command):
         board_dir = board_of_invocation(invocation, cwd, env)
         if board_dir is None:
             continue
+        by = invocation.assignments.get("STATUS_BOARD_BY") or env.get("STATUS_BOARD_BY", "controller")
         try:
-            attach_session(env, session, board_dir, now, wait=False)
-            if invocation.command == "render":
-                set_owner(board_dir, session, wait=False)
+            attach_session(env, session, board_dir, now, wait=False, by=by)
             calm(env, session)
         except Busy:
             warn_busy(env, session, out, "this session was not attached; the next board.py command attaches it")
@@ -2477,10 +2606,11 @@ def hook_pre_artifact(payload: dict, env: dict, now: datetime.datetime, out) -> 
 
 
 def hook_post_artifact(payload: dict, env: dict, now: datetime.datetime, out) -> None:
-    """Record the publish: the PreToolUse snapshot when there is one, else the file as it is now."""
+    """Record the publish: the PreToolUse snapshot when there is one, else the file as it is now. The
+    publishing session owns the page from then on, unless it is a lane; a failed call records nothing."""
     session = payload.get("session_id")
     tool_input = payload.get("tool_input") or {}
-    if not tool_input.get("file_path"):
+    if not tool_input.get("file_path") or tool_failed(payload):
         return
     file_path = str(Path(tool_input["file_path"]).expanduser().resolve())
     snapshot_file = snapshot_path(env, session, payload.get("tool_use_id"), file_path)
@@ -2491,7 +2621,8 @@ def hook_post_artifact(payload: dict, env: dict, now: datetime.datetime, out) ->
     meta = {"hash": snapshot.get("hash"), "seq": snapshot.get("seq")} if snapshot else None
     urls = ([tool_input["url"]] if tool_input.get("url") else []) or urls_in(payload.get("tool_response"))
     try:
-        record_publish(board_dir, Path(file_path), urls[0] if urls else None, now, meta=meta, session=session, wait=False)
+        owner = None if lane_session(env, session) else session
+        record_publish(board_dir, Path(file_path), urls[0] if urls else None, now, meta=meta, session=owner, wait=False)
         calm(env, session)
     except Busy:
         warn_busy(env, session, out, "this publish was not recorded — after it, run: board.py published")
@@ -2877,7 +3008,7 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
         if by not in WRITERS:
             raise UsageError(f"STATUS_BOARD_BY is one of {', '.join(WRITERS)}")
         ctx = Context(board_dir, repo, now, at, at_given, commit, by, env, out, err,
-                      getattr(args, "quiet", False), env.get("CLAUDE_SESSION_ID"))
+                      getattr(args, "quiet", False), env.get("CLAUDE_CODE_SESSION_ID") or env.get("CLAUDE_SESSION_ID"))
         if by == "lane" and command not in LANE_COMMANDS and writes(command, args):
             raise Refused(f"a lane session may only note and block; the controller runs {command}")
         if command in EVENT_COMMANDS:
@@ -2924,8 +3055,7 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
                     publish = read_json(board_dir / PUBLISH, {})
                     publish["out"] = str(target)
                     write_json(board_dir / PUBLISH, publish)
-            attach_session(env, ctx.session, board_dir, now)
-            set_owner(board_dir, ctx.session)
+            attach_session(env, ctx.session, board_dir, now, by=ctx.by)
             line = publish_line(board_dir, b)
             out(line or f"rendered {target} ({size // 1024} KB, seq {b.seq}); published")
             return 0
@@ -2941,7 +3071,7 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
             path = Path(args.path or publish.get("out") or board_dir / DEFAULT_PAGE)
             if not path.is_file():
                 raise Refused(f"no page at {path}; run board.py render")
-            record = record_publish(board_dir, path, args.url, now)
+            record = record_publish(board_dir, path, args.url, now, session=None if ctx.by == "lane" else ctx.session)
             out(f"published: seq {record['published_seq']} → {record.get('url') or '(no url yet)'}")
             return 0
         if command == "attach":

@@ -100,9 +100,9 @@ icon `checklist`. The PostToolUse hook records the publish — there is no ackno
 
 | Hook | What it does |
 |---|---|
-| `PostToolUse` Bash | a command that *runs* `board.py` (not one that merely names it) attaches the session to its board (24 h); `render` makes it the page's **owner** |
+| `PostToolUse` Bash | a command that *runs* `board.py` and succeeds (not one that merely names it; `$B …` and `env`/`time` prefixes count) attaches the session to its board (24 h) |
 | `PreToolUse` Artifact | publishing the out path snapshots the hash the page carries at that moment |
-| `PostToolUse` Artifact | records that snapshot (and the URL on a first publish); the publisher owns the page |
+| `PostToolUse` Artifact | records that snapshot (and the URL on a first publish); the publisher becomes the page's **owner** — never a lane session (`STATUS_BOARD_BY=lane`), and a failed publish records nothing |
 | `UserPromptSubmit` | the owner only: one line before the owner's message when the page lags or the run went quiet |
 | `Stop` | **blocks the end of the owner's turn** with unpublished events or a moved ledger, naming the command; another attached session gets at most a `systemMessage` |
 
