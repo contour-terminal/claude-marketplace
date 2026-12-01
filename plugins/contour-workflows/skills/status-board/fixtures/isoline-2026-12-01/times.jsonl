@@ -9,6 +9,7 @@
 {"logged": "2026-11-26 20:19:02", "event": "done", "task": "P5.0", "fix_rounds": 1}
 {"logged": "2026-11-26 20:35:41", "event": "group", "group": "P7", "name": "Code memory and platform"}
 {"logged": "2026-11-26 20:35:41", "event": "start", "task": "P7.0", "title": "Write the P7 plan", "group": "P7"}
+{"logged": "2026-11-26 20:35:41", "event": "group", "group": "P6", "name": "arm64 backend"}
 {"logged": "2026-11-26 20:49:13", "event": "report", "task": "P7.0"}
 {"logged": "2026-11-26 20:49:13", "event": "step", "task": "P7.0", "step": "review", "title": "Plan review"}
 {"logged": "2026-11-26 21:06:19", "event": "step-done", "task": "P7.0", "step": "review", "note": "2 Critical, 8 Important, 9 Minor"}
@@ -33,10 +34,18 @@
 {"logged": "2026-11-26 22:39:49", "event": "step", "task": "P12.0", "step": "fix-1", "title": "Revise the plan per its review"}
 {"logged": "2026-11-26 22:57:48", "event": "step-done", "task": "P12.0", "step": "fix-1", "note": "28/28 fixed; 23 tasks"}
 {"logged": "2026-11-26 22:57:48", "event": "done", "task": "P12.0", "fix_rounds": 1}
+{"logged": "2026-11-26 23:04:47", "event": "group", "group": "P17", "name": "C API"}
+{"logged": "2026-11-26 23:04:47", "event": "start", "task": "P17.0", "title": "Write the P17 plan", "group": "P17"}
+{"logged": "2026-11-26 23:21:00", "event": "report", "task": "P17.0"}
+{"logged": "2026-11-26 23:21:00", "event": "step", "task": "P17.0", "step": "review", "title": "Plan review (P17a + P17b)"}
 {"logged": "2026-11-26 23:34:38", "event": "group", "group": "P15", "name": "1.0 hardening and release"}
 {"logged": "2026-11-26 23:34:38", "event": "start", "task": "P15.0", "title": "Write the P15 plan", "group": "P15"}
+{"logged": "2026-11-26 23:42:10", "event": "step-done", "task": "P17.0", "step": "review", "note": "4 Critical, 14 Important, 13 Minor"}
+{"logged": "2026-11-26 23:42:11", "event": "step", "task": "P17.0", "step": "fix-1", "title": "Revise P17a/P17b per review"}
 {"logged": "2026-11-26 23:48:00", "event": "report", "task": "P15.0"}
 {"logged": "2026-11-26 23:48:00", "event": "step", "task": "P15.0", "step": "review", "title": "Plan review"}
+{"logged": "2026-11-26 23:58:30", "event": "step-done", "task": "P17.0", "step": "fix-1", "note": "31/31 fixed; P17a 24, P17b 14"}
+{"logged": "2026-11-26 23:58:30", "event": "done", "task": "P17.0", "fix_rounds": 1}
 {"logged": "2026-11-27 00:07:41", "event": "step-done", "task": "P15.0", "step": "review", "note": "2 Critical, 14 Important, 12 Minor"}
 {"logged": "2026-11-27 00:07:41", "event": "step", "task": "P15.0", "step": "fix-1", "title": "Revise P15 per review (split P15a/P15b)"}
 {"logged": "2026-11-27 00:20:48", "event": "step-done", "task": "P15.0", "step": "fix-1", "note": "28/28; split P15a 6 + P15b 29"}
@@ -45,20 +54,93 @@
 {"logged": "2026-11-27 01:28:54", "event": "done", "task": "P5.1", "fix_rounds": 0}
 {"logged": "2026-11-27 01:28:54", "event": "start", "task": "P5.2", "title": "Task 1: runtime seams for the compiler", "group": "P5"}
 {"logged": "2026-11-27 01:28:54", "event": "step", "task": "P5.2", "step": "implement", "title": "Implementation"}
+{"logged": "2026-11-27 01:55:48", "event": "group", "group": "VF", "name": "Validator branch-cost fix (own PR)"}
+{"logged": "2026-11-27 01:55:48", "event": "start", "task": "VF.1", "title": "Validator: O(1) amortized per branch", "group": "VF"}
+{"logged": "2026-11-27 02:04:54", "event": "group", "group": "P17", "name": "C API"}
+{"logged": "2026-11-27 02:04:54", "event": "start", "task": "P17.1", "title": "Unit A pre-flight: can it start on master now?", "group": "P17"}
+{"logged": "2026-11-27 02:13:23", "event": "done", "task": "P17.1", "fix_rounds": 0}
+{"logged": "2026-11-27 02:13:23", "event": "start", "task": "P17.2", "title": "Unit A Task 1: handles in Extern.hpp, alive-token, engine rows", "group": "P17"}
+{"logged": "2026-11-27 02:13:23", "event": "step", "task": "P17.2", "step": "implement", "title": "Implementation"}
+{"logged": "2026-11-27 02:13:27", "event": "report", "task": "P17.1", "at": "2026-11-27 02:12:40"}
+{"logged": "2026-11-27 02:13:27", "event": "done", "task": "P17.1", "fix_rounds": 0}
+{"logged": "2026-11-27 02:31:58", "event": "report", "task": "VF.1"}
+{"logged": "2026-11-27 02:31:58", "event": "step", "task": "VF.1", "step": "review", "title": "Review (correctness-first)"}
+{"logged": "2026-11-27 02:32:43", "event": "report", "task": "P17.2"}
+{"logged": "2026-11-27 02:32:43", "event": "step-done", "task": "P17.2", "step": "implement", "note": "8a46d86"}
+{"logged": "2026-11-27 02:32:43", "event": "step", "task": "P17.2", "step": "review", "title": "Task review"}
 {"logged": "2026-11-27 02:34:48", "event": "idle", "where": "P5.2", "since": "2026-11-27 02:11:12", "what": "wine test run produced no output for 23 min (likely a hang); asked to find the case per-test under timeout 60"}
+{"logged": "2026-11-27 02:37:18", "event": "step-done", "task": "P17.2", "step": "review", "note": "NEEDS FIXES"}
+{"logged": "2026-11-27 02:37:18", "event": "step", "task": "P17.2", "step": "fix-1", "title": "Fix round 1"}
+{"logged": "2026-11-27 02:47:47", "event": "step-done", "task": "P17.2", "step": "fix-1", "note": "escape test, cap, growth errors"}
+{"logged": "2026-11-27 02:47:47", "event": "step", "task": "P17.2", "step": "re-review", "title": "Scoped re-review"}
+{"logged": "2026-11-27 02:48:27", "event": "step-done", "task": "P17.2", "step": "re-review", "note": "cap helper missing"}
+{"logged": "2026-11-27 02:48:28", "event": "step", "task": "P17.2", "step": "fix-2", "title": "Fix round 2"}
+{"logged": "2026-11-27 02:51:38", "event": "step-done", "task": "VF.1", "step": "review", "note": "needs fixes; fuzz-equivalent"}
+{"logged": "2026-11-27 02:51:38", "event": "step", "task": "VF.1", "step": "fix-1", "title": "Fix round 1"}
 {"logged": "2026-11-27 02:53:48", "event": "idle", "where": "P5.2", "since": "2026-11-27 02:36:48", "what": "silent 17 min, nothing running; nudged"}
+{"logged": "2026-11-27 02:54:02", "event": "step-done", "task": "P17.2", "step": "fix-2", "note": "cap helper + front fix"}
+{"logged": "2026-11-27 02:54:02", "event": "step", "task": "P17.2", "step": "re-review-2", "title": "Scoped re-review 2"}
+{"logged": "2026-11-27 02:54:57", "event": "step-done", "task": "P17.2", "step": "re-review-2", "note": "untagged cases"}
+{"logged": "2026-11-27 02:54:57", "event": "step", "task": "P17.2", "step": "fix-3", "title": "Fix round 3"}
+{"logged": "2026-11-27 02:59:27", "event": "step-done", "task": "P17.2", "step": "fix-3", "note": "15 cases capped"}
+{"logged": "2026-11-27 02:59:28", "event": "done", "task": "P17.2", "fix_rounds": 3}
+{"logged": "2026-11-27 02:59:28", "event": "start", "task": "P17.3", "title": "Unit A Task 2: instance-free memories, host-made externs", "group": "P17"}
+{"logged": "2026-11-27 02:59:28", "event": "step", "task": "P17.3", "step": "implement", "title": "Implementation"}
+{"logged": "2026-11-27 03:06:17", "event": "step-done", "task": "VF.1", "step": "fix-1", "note": "guards pinned; deterministic count"}
+{"logged": "2026-11-27 03:06:17", "event": "step", "task": "VF.1", "step": "re-review", "title": "Re-review (fuzz)"}
 {"logged": "2026-11-27 03:12:13", "event": "report", "task": "P5.2"}
 {"logged": "2026-11-27 03:12:13", "event": "step-done", "task": "P5.2", "step": "implement", "note": "4 commits + F1–F4"}
 {"logged": "2026-11-27 03:12:13", "event": "step", "task": "P5.2", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 03:13:56", "event": "report", "task": "P17.3"}
+{"logged": "2026-11-27 03:13:56", "event": "step-done", "task": "P17.3", "step": "implement", "note": "8fb6ee2"}
+{"logged": "2026-11-27 03:13:56", "event": "step", "task": "P17.3", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 03:15:01", "event": "step-done", "task": "VF.1", "step": "re-review", "note": "sound; docs wording"}
+{"logged": "2026-11-27 03:15:01", "event": "step", "task": "VF.1", "step": "fix-2", "title": "Fix round 2 + full gate"}
 {"logged": "2026-11-27 03:16:19", "event": "step-done", "task": "P5.2", "step": "review", "note": "PASS/PASS"}
 {"logged": "2026-11-27 03:16:19", "event": "step", "task": "P5.2", "step": "fix-1", "title": "Minors as fixups"}
+{"logged": "2026-11-27 03:18:14", "event": "step-done", "task": "P17.3", "step": "review", "note": "PASS; InvalidType ruling"}
+{"logged": "2026-11-27 03:18:14", "event": "step", "task": "P17.3", "step": "fix-1", "title": "Fix round 1"}
+{"logged": "2026-11-27 03:26:32", "event": "step-done", "task": "P17.3", "step": "fix-1", "note": "InvalidType, OOM values"}
+{"logged": "2026-11-27 03:26:32", "event": "step", "task": "P17.3", "step": "re-review", "title": "Scoped re-review"}
+{"logged": "2026-11-27 03:27:33", "event": "step-done", "task": "P17.3", "step": "re-review", "note": "heap Bot"}
+{"logged": "2026-11-27 03:27:33", "event": "step", "task": "P17.3", "step": "fix-2", "title": "Fix round 2"}
+{"logged": "2026-11-27 03:30:29", "event": "step-done", "task": "VF.1", "step": "fix-2", "note": "docs + full gate"}
+{"logged": "2026-11-27 03:30:29", "event": "step", "task": "VF.1", "step": "squash", "title": "Squash + PR"}
+{"logged": "2026-11-27 03:31:02", "event": "step-done", "task": "P17.3", "step": "fix-2", "note": "BottomHeap"}
+{"logged": "2026-11-27 03:31:02", "event": "done", "task": "P17.3", "fix_rounds": 2}
+{"logged": "2026-11-27 03:31:02", "event": "start", "task": "P17.4", "title": "Unit A Task 3: positional instantiation, store-level calls, foreign handles as values", "group": "P17"}
+{"logged": "2026-11-27 03:31:02", "event": "step", "task": "P17.4", "step": "implement", "title": "Implementation (GCC + coverage + perf)"}
+{"logged": "2026-11-27 03:33:57", "event": "step-done", "task": "VF.1", "step": "squash", "note": "PR #8"}
+{"logged": "2026-11-27 03:33:57", "event": "step", "task": "VF.1", "step": "ci", "title": "CI on PR #8"}
 {"logged": "2026-11-27 03:34:20", "event": "step-done", "task": "P5.2", "step": "fix-1", "note": "minors folded"}
 {"logged": "2026-11-27 03:34:20", "event": "done", "task": "P5.2", "fix_rounds": 1}
+{"logged": "2026-11-27 03:54:05", "event": "idle", "where": "P17.4", "since": "2026-11-27 03:32:05", "what": "silent 22 min, nothing running; nudged"}
+{"logged": "2026-11-27 03:54:05", "event": "step-done", "task": "VF.1", "step": "ci", "note": "8/8 green"}
+{"logged": "2026-11-27 03:54:05", "event": "done", "task": "VF.1", "fix_rounds": 2}
+{"logged": "2026-11-27 03:58:12", "event": "report", "task": "P17.4"}
+{"logged": "2026-11-27 03:58:12", "event": "step-done", "task": "P17.4", "step": "implement", "note": "5deefa0"}
+{"logged": "2026-11-27 03:58:12", "event": "step", "task": "P17.4", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 04:03:07", "event": "step-done", "task": "P17.4", "step": "review", "note": "PASS; rename ruling"}
+{"logged": "2026-11-27 04:03:07", "event": "step", "task": "P17.4", "step": "fix-1", "title": "Fix round 1"}
 {"logged": "2026-11-27 04:04:41", "event": "start", "task": "P5.3", "title": "Rebase onto P4's Task 8 head (drop F1–F4 and commits 1–3)", "group": "P5"}
+{"logged": "2026-11-27 04:09:23", "event": "step-done", "task": "P17.4", "step": "fix-1", "note": "rename + rows"}
+{"logged": "2026-11-27 04:09:23", "event": "done", "task": "P17.4", "fix_rounds": 1}
+{"logged": "2026-11-27 04:09:23", "event": "start", "task": "P17.5", "title": "Unit A Task 4: StoreOptions and the single constructor", "group": "P17"}
+{"logged": "2026-11-27 04:09:23", "event": "step", "task": "P17.5", "step": "implement", "title": "Implementation (wine + qemu)"}
 {"logged": "2026-11-27 04:10:12", "event": "report", "task": "P5.3"}
 {"logged": "2026-11-27 04:10:12", "event": "done", "task": "P5.3", "fix_rounds": 0}
 {"logged": "2026-11-27 04:10:12", "event": "start", "task": "P5.4", "title": "Task 2a: lease, dispatch rows, view structs, prepareInstance", "group": "P5"}
 {"logged": "2026-11-27 04:10:12", "event": "step", "task": "P5.4", "step": "implement", "title": "Implementation"}
+{"logged": "2026-11-27 04:38:53", "event": "idle", "where": "P17.5", "since": "2026-11-27 04:14:52", "what": "isoline_test '*' spinning 24 min at 100% CPU (hidden cases or a looping mutant); nudged"}
+{"logged": "2026-11-27 04:46:40", "event": "report", "task": "P17.5"}
+{"logged": "2026-11-27 04:46:40", "event": "step-done", "task": "P17.5", "step": "implement", "note": "cae7ee8"}
+{"logged": "2026-11-27 04:46:41", "event": "step", "task": "P17.5", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 04:50:17", "event": "step-done", "task": "P17.5", "step": "review", "note": "nested-invocation docs"}
+{"logged": "2026-11-27 04:50:18", "event": "step", "task": "P17.5", "step": "fix-1", "title": "Fix round 1"}
+{"logged": "2026-11-27 04:54:44", "event": "step-done", "task": "P17.5", "step": "fix-1", "note": "nesting docs"}
+{"logged": "2026-11-27 04:54:44", "event": "done", "task": "P17.5", "fix_rounds": 1}
+{"logged": "2026-11-27 04:54:44", "event": "start", "task": "P17.6", "title": "Unit A: whole-branch review, PR, merge", "group": "P17"}
+{"logged": "2026-11-27 04:54:44", "event": "step", "task": "P17.6", "step": "review", "title": "Whole-branch review"}
 {"logged": "2026-11-27 04:58:58", "event": "report", "task": "P5.4"}
 {"logged": "2026-11-27 04:58:58", "event": "step-done", "task": "P5.4", "step": "implement", "note": "e6d7f88"}
 {"logged": "2026-11-27 04:58:58", "event": "step", "task": "P5.4", "step": "review", "title": "Task review"}
@@ -66,6 +148,12 @@
 {"logged": "2026-11-27 05:04:23", "event": "done", "task": "P5.4", "fix_rounds": 0}
 {"logged": "2026-11-27 05:04:23", "event": "start", "task": "P5.5", "title": "Task 3: compiler config, errors, feature support, context layout", "group": "P5"}
 {"logged": "2026-11-27 05:04:23", "event": "step", "task": "P5.5", "step": "implement", "title": "Implementation (full gate)"}
+{"logged": "2026-11-27 05:06:57", "event": "step-done", "task": "P17.6", "step": "review", "note": "two accessors missing"}
+{"logged": "2026-11-27 05:06:57", "event": "step", "task": "P17.6", "step": "fix-wave", "title": "Final fix wave (full gate)"}
+{"logged": "2026-11-27 06:05:16", "event": "step-done", "task": "P17.6", "step": "fix-wave", "note": "PR #9 merged b50de78"}
+{"logged": "2026-11-27 06:05:16", "event": "done", "task": "P17.6", "fix_rounds": 1}
+{"logged": "2026-11-27 06:05:16", "event": "start", "task": "P17.7", "title": "Unit B Task 5: vendored wasm.h, isoline_c targets, exports", "group": "P17"}
+{"logged": "2026-11-27 06:05:16", "event": "step", "task": "P17.7", "step": "implement", "title": "Implementation (wine/msvc/qemu)"}
 {"logged": "2026-11-27 06:05:37", "event": "report", "task": "P5.5"}
 {"logged": "2026-11-27 06:05:37", "event": "step-done", "task": "P5.5", "step": "implement", "note": "0608b52"}
 {"logged": "2026-11-27 06:05:37", "event": "step", "task": "P5.5", "step": "review", "title": "Task review"}
@@ -73,11 +161,24 @@
 {"logged": "2026-11-27 06:13:14", "event": "done", "task": "P5.5", "fix_rounds": 0}
 {"logged": "2026-11-27 06:13:14", "event": "start", "task": "P5.6", "title": "Task 4: the SSA IR", "group": "P5"}
 {"logged": "2026-11-27 06:13:14", "event": "step", "task": "P5.6", "step": "implement", "title": "Implementation (+msvc)"}
+{"logged": "2026-11-27 06:32:03", "event": "report", "task": "P17.7"}
+{"logged": "2026-11-27 06:32:03", "event": "step-done", "task": "P17.7", "step": "implement", "note": "5e8a71e"}
+{"logged": "2026-11-27 06:32:03", "event": "step", "task": "P17.7", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 06:39:07", "event": "step-done", "task": "P17.7", "step": "review", "note": "leak fixture, PIC cost"}
+{"logged": "2026-11-27 06:39:07", "event": "step", "task": "P17.7", "step": "fix-1", "title": "Fix round 1"}
 {"logged": "2026-11-27 06:46:41", "event": "group", "group": "P19", "name": "Compile-time reflection and annotations (with fallback)"}
 {"logged": "2026-11-27 06:46:41", "event": "start", "task": "P19.0", "title": "Write the P19 plan", "group": "P19"}
+{"logged": "2026-11-27 06:57:56", "event": "step-done", "task": "P17.7", "step": "fix-1", "note": "b99ba72"}
+{"logged": "2026-11-27 06:57:56", "event": "step", "task": "P17.7", "step": "re-review", "title": "Scoped re-review"}
+{"logged": "2026-11-27 06:57:56", "event": "group", "group": "FIX", "name": "Master fixes"}
+{"logged": "2026-11-27 06:57:56", "event": "start", "task": "FIX.1", "title": "GCC 16 release build on master", "group": "FIX"}
 {"logged": "2026-11-27 06:58:17", "event": "report", "task": "P5.6"}
 {"logged": "2026-11-27 06:58:17", "event": "step-done", "task": "P5.6", "step": "implement", "note": "2c73aed"}
 {"logged": "2026-11-27 06:58:17", "event": "step", "task": "P5.6", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 06:59:09", "event": "step-done", "task": "P17.7", "step": "re-review", "note": "addressed"}
+{"logged": "2026-11-27 06:59:09", "event": "done", "task": "P17.7", "fix_rounds": 1}
+{"logged": "2026-11-27 06:59:09", "event": "start", "task": "P17.8", "title": "Unit B Task 6: header lint, ABI layout rows, calling convention (+PIC split)", "group": "P17"}
+{"logged": "2026-11-27 06:59:09", "event": "step", "task": "P17.8", "step": "implement", "title": "Implementation"}
 {"logged": "2026-11-27 07:05:11", "event": "step-done", "task": "P5.6", "step": "review", "note": "PASS"}
 {"logged": "2026-11-27 07:05:11", "event": "done", "task": "P5.6", "fix_rounds": 0}
 {"logged": "2026-11-27 07:05:11", "event": "start", "task": "P5.7", "title": "Task 5: translation (control flow, locals, numerics, calls, globals, polls)", "group": "P5"}
@@ -86,11 +187,19 @@
 {"logged": "2026-11-27 07:07:29", "event": "start", "task": "P19.1", "title": "Design review of the P19 plan", "group": "P19"}
 {"logged": "2026-11-27 07:27:52", "event": "done", "task": "P19.1", "fix_rounds": 0}
 {"logged": "2026-11-27 07:27:52", "event": "start", "task": "P19.2", "title": "Revise the P19 plan (review + owner answers)", "group": "P19"}
+{"logged": "2026-11-27 07:27:52", "event": "report", "task": "P17.8"}
+{"logged": "2026-11-27 07:27:52", "event": "step-done", "task": "P17.8", "step": "implement", "note": "a74b3aa"}
+{"logged": "2026-11-27 07:27:52", "event": "step", "task": "P17.8", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 07:35:12", "event": "step-done", "task": "P17.8", "step": "review", "note": "PASS"}
+{"logged": "2026-11-27 07:35:12", "event": "done", "task": "P17.8", "fix_rounds": 0}
+{"logged": "2026-11-27 07:35:12", "event": "start", "task": "P17.9", "title": "Unit B Task 7: isoline_error_t, error table, immortal OOM, boundary", "group": "P17"}
+{"logged": "2026-11-27 07:35:12", "event": "step", "task": "P17.9", "step": "implement", "title": "Implementation"}
 {"logged": "2026-11-27 07:36:44", "event": "done", "task": "P19.2", "fix_rounds": 0}
 {"logged": "2026-11-27 07:36:44", "event": "start", "task": "P19.3", "title": "Pre-flight conflict scan", "group": "P19"}
 {"logged": "2026-11-27 07:53:02", "event": "report", "task": "P5.7"}
 {"logged": "2026-11-27 07:53:02", "event": "step-done", "task": "P5.7", "step": "implement", "note": "57b1369"}
 {"logged": "2026-11-27 07:53:02", "event": "step", "task": "P5.7", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 07:59:32", "event": "done", "task": "FIX.1", "fix_rounds": 1}
 {"logged": "2026-11-27 08:03:00", "event": "step-done", "task": "P5.7", "step": "review", "note": "N·S merges, uncapped edges"}
 {"logged": "2026-11-27 08:03:00", "event": "step", "task": "P5.7", "step": "fix-1", "title": "Fix round 1"}
 {"logged": "2026-11-27 08:03:53", "event": "done", "task": "P19.3", "fix_rounds": 0}
@@ -98,17 +207,31 @@
 {"logged": "2026-11-27 08:24:34", "event": "step", "task": "P5.7", "step": "re-review", "title": "Scoped re-review"}
 {"logged": "2026-11-27 08:27:32", "event": "step-done", "task": "P5.7", "step": "re-review", "note": "seal pass uncharged"}
 {"logged": "2026-11-27 08:27:32", "event": "step", "task": "P5.7", "step": "fix-2", "title": "Fix round 2"}
+{"logged": "2026-11-27 08:36:16", "event": "report", "task": "P17.9"}
+{"logged": "2026-11-27 08:36:16", "event": "step-done", "task": "P17.9", "step": "implement", "note": "558b3c5"}
+{"logged": "2026-11-27 08:36:16", "event": "step", "task": "P17.9", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 08:43:08", "event": "step-done", "task": "P17.9", "step": "review", "note": "immortal mutation, detail ABI"}
+{"logged": "2026-11-27 08:43:08", "event": "step", "task": "P17.9", "step": "fix-1", "title": "Fix round 1"}
 {"logged": "2026-11-27 08:43:22", "event": "step-done", "task": "P5.7", "step": "fix-2", "note": "a72d510"}
 {"logged": "2026-11-27 08:43:22", "event": "step", "task": "P5.7", "step": "re-review-2", "title": "Scoped re-review 2"}
 {"logged": "2026-11-27 08:44:41", "event": "step-done", "task": "P5.7", "step": "re-review-2", "note": "clean"}
 {"logged": "2026-11-27 08:44:41", "event": "done", "task": "P5.7", "fix_rounds": 2}
 {"logged": "2026-11-27 08:44:42", "event": "start", "task": "P5.8", "title": "Task 6: translation of memories, tables, references, bulk", "group": "P5"}
 {"logged": "2026-11-27 08:44:42", "event": "step", "task": "P5.8", "step": "implement", "title": "Implementation"}
+{"logged": "2026-11-27 09:20:06", "event": "step-done", "task": "P17.9", "step": "fix-1", "note": "1743187"}
+{"logged": "2026-11-27 09:20:06", "event": "step", "task": "P17.9", "step": "re-review", "title": "Scoped re-review"}
+{"logged": "2026-11-27 09:21:37", "event": "step-done", "task": "P17.9", "step": "re-review", "note": "clean"}
+{"logged": "2026-11-27 09:21:37", "event": "done", "task": "P17.9", "fix_rounds": 1}
+{"logged": "2026-11-27 09:21:37", "event": "start", "task": "P17.10", "title": "Unit B Task 8: vectors and names", "group": "P17"}
+{"logged": "2026-11-27 09:21:37", "event": "step", "task": "P17.10", "step": "implement", "title": "Implementation"}
 {"logged": "2026-11-27 10:04:36", "event": "start", "task": "P19.4", "title": "P19a Task 1: one C++23 enum-table checker", "group": "P19"}
 {"logged": "2026-11-27 10:04:36", "event": "step", "task": "P19.4", "step": "implement", "title": "Implementation"}
 {"logged": "2026-11-27 10:06:39", "event": "report", "task": "P5.8"}
 {"logged": "2026-11-27 10:06:39", "event": "step-done", "task": "P5.8", "step": "implement", "note": "12cc1ba"}
 {"logged": "2026-11-27 10:06:39", "event": "step", "task": "P5.8", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 10:08:45", "event": "done", "task": "P17.10", "fix_rounds": 0}
+{"logged": "2026-11-27 10:08:45", "event": "start", "task": "P17.11", "title": "Unit B Task 9: types, v128, exnref, 64-bit limits", "group": "P17"}
+{"logged": "2026-11-27 10:08:45", "event": "step", "task": "P17.11", "step": "implement", "title": "Implementation"}
 {"logged": "2026-11-27 10:15:08", "event": "step-done", "task": "P5.8", "step": "review", "note": "post-select offset"}
 {"logged": "2026-11-27 10:15:08", "event": "step", "task": "P5.8", "step": "fix-1", "title": "Fix round 1"}
 {"logged": "2026-11-27 10:27:14", "event": "report", "task": "P19.4"}
@@ -153,12 +276,17 @@
 {"logged": "2026-11-27 12:03:19", "event": "report", "task": "P5.9"}
 {"logged": "2026-11-27 12:03:19", "event": "step-done", "task": "P5.9", "step": "implement", "note": "a1d8310"}
 {"logged": "2026-11-27 12:03:19", "event": "step", "task": "P5.9", "step": "review", "title": "Task review"}
+{"logged": "2026-11-27 12:04:03", "event": "report", "task": "P17.11"}
+{"logged": "2026-11-27 12:04:03", "event": "step-done", "task": "P17.11", "step": "implement", "note": "8a80a55"}
+{"logged": "2026-11-27 12:04:04", "event": "step", "task": "P17.11", "step": "review", "title": "Task review"}
 {"logged": "2026-11-27 12:06:10", "event": "step-done", "task": "P19.6", "step": "review", "note": "source-local escape"}
 {"logged": "2026-11-27 12:06:10", "event": "step", "task": "P19.6", "step": "fix-1", "title": "Fix round 1"}
 {"logged": "2026-11-27 12:09:16", "event": "step-done", "task": "P5.9", "step": "review", "note": "PASS"}
 {"logged": "2026-11-27 12:09:16", "event": "done", "task": "P5.9", "fix_rounds": 0}
 {"logged": "2026-11-27 12:09:16", "event": "start", "task": "P5.10", "title": "Task 7: pass manager, folding, CFG simplification, DCE", "group": "P5"}
 {"logged": "2026-11-27 12:09:16", "event": "step", "task": "P5.10", "step": "implement", "title": "Implementation"}
+{"logged": "2026-11-27 12:10:27", "event": "step-done", "task": "P17.11", "step": "review", "note": "own-on-refusal, v128"}
+{"logged": "2026-11-27 12:10:27", "event": "step", "task": "P17.11", "step": "fix-1", "title": "Fix round 1"}
 {"logged": "2026-11-27 12:20:24", "event": "step-done", "task": "P19.6", "step": "fix-1", "note": "47cbc3e"}
 {"logged": "2026-11-27 12:20:24", "event": "step", "task": "P19.6", "step": "re-review", "title": "Scoped re-review"}
 {"logged": "2026-11-27 12:21:35", "event": "step-done", "task": "P19.6", "step": "re-review", "note": "lint misses claims"}
@@ -174,6 +302,12 @@
 {"logged": "2026-11-27 13:01:22", "event": "step", "task": "P19.7", "step": "review", "title": "Task review"}
 {"logged": "2026-11-27 13:05:45", "event": "step-done", "task": "P19.7", "step": "review", "note": "dead check, untestable"}
 {"logged": "2026-11-27 13:05:45", "event": "step", "task": "P19.7", "step": "fix-1", "title": "Fix round 1"}
+{"logged": "2026-11-27 13:06:26", "event": "step-done", "task": "P17.11", "step": "fix-1", "note": "a334b2d"}
+{"logged": "2026-11-27 13:06:26", "event": "step", "task": "P17.11", "step": "re-review", "title": "Scoped re-review"}
+{"logged": "2026-11-27 13:08:13", "event": "step-done", "task": "P17.11", "step": "re-review", "note": "clean"}
+{"logged": "2026-11-27 13:08:13", "event": "done", "task": "P17.11", "fix_rounds": 1}
+{"logged": "2026-11-27 13:08:46", "event": "start", "task": "P17.12", "title": "Unit B Task 10: engines and keyed options", "group": "P17"}
+{"logged": "2026-11-27 13:08:46", "event": "step", "task": "P17.12", "step": "implement", "title": "Implementation"}
 {"logged": "2026-11-27 13:17:58", "event": "step-done", "task": "P19.7", "step": "fix-1", "note": "467f785"}
 {"logged": "2026-11-27 13:17:58", "event": "step", "task": "P19.7", "step": "re-review", "title": "Scoped re-review"}
 {"logged": "2026-11-27 13:18:59", "event": "step-done", "task": "P19.7", "step": "re-review", "note": "clean"}
@@ -185,11 +319,18 @@
 {"logged": "2026-11-27 13:27:37", "event": "step", "task": "P5.10", "step": "review", "title": "Task review"}
 {"logged": "2026-11-27 13:34:19", "event": "step-done", "task": "P5.10", "step": "review", "note": "countdown convention, release verify"}
 {"logged": "2026-11-27 13:34:19", "event": "step", "task": "P5.10", "step": "fix-1", "title": "Fix round 1"}
+{"logged": "2026-11-27 13:38:48", "event": "idle", "where": "P17.12", "since": "2026-11-27 13:17:00", "what": "T10: waiting on item 1's CI after it had already passed; nudged"}
+{"logged": "2026-11-27 13:40:06", "event": "step-done", "task": "P17.12", "step": "implement", "note": "blocked on P8-F1; item 1 only (5dfa283)"}
+{"logged": "2026-11-27 13:40:06", "event": "done", "task": "P17.12", "fix_rounds": 0}
+{"logged": "2026-11-27 13:40:06", "event": "start", "task": "P17.13", "title": "Unit B1 (Tasks 5–9): whole-branch review, PR, merge", "group": "P17"}
+{"logged": "2026-11-27 13:40:06", "event": "step", "task": "P17.13", "step": "review", "title": "Whole-branch review"}
 {"logged": "2026-11-27 13:41:20", "event": "report", "task": "P19.8"}
 {"logged": "2026-11-27 13:41:20", "event": "step-done", "task": "P19.8", "step": "implement", "note": "cc7a797"}
 {"logged": "2026-11-27 13:41:20", "event": "step", "task": "P19.8", "step": "review", "title": "Task review"}
 {"logged": "2026-11-27 13:48:31", "event": "step-done", "task": "P19.8", "step": "review", "note": "GCC loop-body skip, scan holes"}
 {"logged": "2026-11-27 13:48:31", "event": "step", "task": "P19.8", "step": "fix-1", "title": "Fix round 1"}
+{"logged": "2026-11-27 13:54:19", "event": "step-done", "task": "P17.13", "step": "review", "note": "light fix wave"}
+{"logged": "2026-11-27 13:54:19", "event": "step", "task": "P17.13", "step": "fix-wave", "title": "Fix wave, squash, PR"}
 {"logged": "2026-11-27 13:59:00", "event": "step-done", "task": "P19.8", "step": "fix-1", "note": "15942f2"}
 {"logged": "2026-11-27 13:59:00", "event": "step", "task": "P19.8", "step": "re-review", "title": "Scoped re-review"}
 {"logged": "2026-11-27 14:05:12", "event": "step-done", "task": "P19.8", "step": "re-review", "note": "quadratic slow path"}
@@ -214,6 +355,9 @@
 {"logged": "2026-11-27 14:31:16", "event": "done", "task": "P19.8", "fix_rounds": 4}
 {"logged": "2026-11-27 14:31:16", "event": "start", "task": "P19.9", "title": "P19a Task 6: contract sweep, side-effect rule, lint", "group": "P19"}
 {"logged": "2026-11-27 14:31:16", "event": "step", "task": "P19.9", "step": "implement", "title": "Implementation"}
+{"logged": "2026-11-27 14:39:12", "event": "step-done", "task": "P17.13", "step": "fix-wave", "note": "PR #12, 9f8a833"}
+{"logged": "2026-11-27 14:39:12", "event": "step", "task": "P17.13", "step": "re-check", "title": "Scoped re-check of the fix wave"}
+{"logged": "2026-11-27 14:39:53", "event": "step-done", "task": "P17.13", "step": "re-check", "note": "READY; waits for P18"}
 {"logged": "2026-11-27 14:54:44", "event": "report", "task": "P19.9"}
 {"logged": "2026-11-27 14:54:44", "event": "step-done", "task": "P19.9", "step": "implement", "note": "fe1ad64"}
 {"logged": "2026-11-27 14:54:44", "event": "step", "task": "P19.9", "step": "review", "title": "Task review"}
@@ -241,6 +385,7 @@
 {"logged": "2026-11-27 15:47:21", "event": "step", "task": "P5.11", "step": "review", "title": "Task review"}
 {"logged": "2026-11-27 15:53:58", "event": "step-done", "task": "P5.11", "step": "review", "note": "observer grow, verifier motion"}
 {"logged": "2026-11-27 15:53:58", "event": "step", "task": "P5.11", "step": "fix-1", "title": "Fix round 1"}
+{"logged": "2026-11-27 16:08:28", "event": "step", "task": "P17.13", "step": "rebase", "title": "Rebase B1 onto P18, PR #12"}
 {"logged": "2026-11-27 16:10:21", "event": "report", "task": "P19.11"}
 {"logged": "2026-11-27 16:10:21", "event": "step-done", "task": "P19.11", "step": "implement", "note": "526dbf95"}
 {"logged": "2026-11-27 16:10:21", "event": "step", "task": "P19.11", "step": "review", "title": "Task review"}
@@ -250,6 +395,7 @@
 {"logged": "2026-11-27 16:13:17", "event": "step", "task": "P19.12", "step": "review", "title": "Whole-branch review"}
 {"logged": "2026-11-27 16:29:20", "event": "step-done", "task": "P19.12", "step": "review", "note": "NEEDS FIX WAVE (P18 merge)"}
 {"logged": "2026-11-27 16:29:20", "event": "step", "task": "P19.12", "step": "fix-wave", "title": "Fix wave, rebase onto P18, squash, PR"}
+{"logged": "2026-11-27 17:23:54", "event": "idle", "where": "P17.13", "since": "2026-11-27 16:54:00", "what": "B1 rebase: waited on a finished CI run with two real Windows test failures; nudged"}
 {"logged": "2026-11-27 17:27:03", "event": "step-done", "task": "P5.11", "step": "fix-1", "note": "ed0a8a42"}
 {"logged": "2026-11-27 17:27:03", "event": "step", "task": "P5.11", "step": "re-review", "title": "Scoped re-review"}
 {"logged": "2026-11-27 17:28:13", "event": "step-done", "task": "P5.11", "step": "re-review", "note": "observer read/write"}
@@ -260,6 +406,7 @@
 {"logged": "2026-11-27 18:01:02", "event": "done", "task": "P5.11", "fix_rounds": 2}
 {"logged": "2026-11-27 18:01:02", "event": "start", "task": "P5.12", "title": "Task 9: machine layer — target seam, conventions, layout, liveness, frames", "group": "P5"}
 {"logged": "2026-11-27 18:01:02", "event": "step", "task": "P5.12", "step": "implement", "title": "Implementation"}
+{"logged": "2026-11-27 18:24:03", "event": "done", "task": "P17.13", "fix_rounds": 2}
 {"logged": "2026-11-27 19:05:35", "event": "report", "task": "P5.12"}
 {"logged": "2026-11-27 19:05:35", "event": "step-done", "task": "P5.12", "step": "implement", "note": "9257cc59"}
 {"logged": "2026-11-27 19:05:35", "event": "step", "task": "P5.12", "step": "review", "title": "Task review"}
@@ -418,18 +565,28 @@
 {"logged": "2026-11-30 06:53:23", "event": "done", "task": "P7.4", "fix_rounds": 1}
 {"logged": "2026-11-30 07:37:50", "event": "idle", "where": "P5.19", "since": "2026-11-30 06:38:00", "what": "tuning: one serial ASan targeted run (incl. Hostile.*) at 87 min under the old quiet pin; nudged to split it"}
 {"logged": "2026-11-30 09:07:36", "event": "idle", "where": "P7", "since": "2026-11-30 06:55:00", "what": "rebase onto P5: full ctest finished with 11 failures (3 lint/unit, 8 load timeouts); agent silent 132 min with nothing running — nudged"}
+{"logged": "2026-11-30 09:37:20", "event": "group", "group": "P5b", "name": "Compiler language completion"}
+{"logged": "2026-11-30 09:37:20", "event": "start", "task": "P5b.1", "title": "Task 1: every null is its hierarchy's bottom", "group": "P5b"}
 {"logged": "2026-11-30 09:52:33", "event": "idle", "where": "P5.19", "since": "2026-11-30 09:09:00", "what": "tuning: fix 10 edited, uncommitted, nothing building, agent silent 43 min — nudged"}
+{"logged": "2026-11-30 10:55:45", "event": "report", "task": "P5b.1", "at": "2026-11-30 10:47:32"}
+{"logged": "2026-11-30 11:39:44", "event": "done", "task": "P5b.1", "fix_rounds": 1}
 {"logged": "2026-11-30 12:52:35", "event": "idle", "where": "P5.19", "since": "2026-11-30 11:58:00", "what": "tuning: 3 fixes committed, agent silent 54 min with nothing running — nudged"}
 {"logged": "2026-11-30 17:17:05", "event": "idle", "where": "P7", "since": "2026-11-30 14:10:00", "what": "controller blocked in a modal AskUserQuestion (pace-node pinning) 13:12–17:12; finished lanes got no follow-up dispatch"}
 {"logged": "2026-11-30 17:17:05", "event": "idle", "where": "P5.19", "since": "2026-11-30 14:45:00", "what": "controller blocked in a modal AskUserQuestion (pace-node pinning) 13:12–17:12; finished lanes got no follow-up dispatch"}
+{"logged": "2026-11-30 17:17:06", "event": "idle", "where": "P5b", "since": "2026-11-30 15:58:00", "what": "controller blocked in a modal AskUserQuestion (pace-node pinning) 13:12–17:12; finished lanes got no follow-up dispatch (PR #28 green, unmerged)"}
 {"logged": "2026-11-30 19:21:18", "event": "start", "task": "P7.5", "title": "Task 5: Windows arm64 unwind and PAC-signed frames", "group": "P7"}
 {"logged": "2026-11-30 19:21:20", "event": "report", "task": "P7.5"}
+{"logged": "2026-11-30 20:33:44", "event": "start", "task": "P6.14", "title": "Task 14: differential lanes on arm64", "group": "P6"}
+{"logged": "2026-11-30 20:33:55", "event": "report", "task": "P6.14"}
 {"logged": "2026-12-01 01:07:18", "event": "idle", "where": "P5.19", "since": "2026-12-01 00:44:00", "what": "CI helper 2 silent 23 min, nothing running in isoline-p05-ci — nudged"}
 {"logged": "2026-12-01 01:52:30", "event": "idle", "where": "P5.19", "since": "2026-12-01 01:29:00", "what": "tuning agent 10 and the fix wave both silent, nothing running — nudged"}
 {"logged": "2026-12-01 03:37:18", "event": "idle", "where": "P5.19", "since": "2026-12-01 03:22:00", "what": "fix wave 2 idle after its asan build finished — nudged"}
+{"logged": "2026-12-01 06:49:24", "event": "done", "task": "P6.14", "fix_rounds": 1}
+{"logged": "2026-12-01 06:49:24", "event": "start", "task": "P6.15", "title": "Task 15", "group": "P6"}
 {"logged": "2026-12-01 08:57:36", "event": "done", "task": "P5.19"}
 {"logged": "2026-12-01 09:52:39", "event": "idle", "where": "P7.5", "since": "2026-12-01 09:40:00", "what": "CI finished; agent's watcher missed it — nudged"}
 {"logged": "2026-12-01 09:57:13", "event": "done", "task": "P7.5", "fix_rounds": 1}
 {"logged": "2026-12-01 09:57:18", "event": "start", "task": "P7.6", "title": "Task 6: CET shadow stacks and IBT", "group": "P7"}
 {"logged": "2026-12-01 11:08:11", "event": "idle", "where": "P7.6", "since": "2026-12-01 10:55:00", "what": "build ended; agent waiting on a missed notification — nudged"}
 {"logged": "2026-12-01 14:30:40", "event": "step", "task": "P7.6", "step": "review", "title": "Task review"}
+{"logged": "2026-12-01 16:08:45", "event": "step", "task": "P6.15", "step": "part1-done", "title": "Part 1 complete (2 fix rounds)"}

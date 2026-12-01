@@ -1,0 +1,19 @@
+{
+ "body": "## Why\n\nAt run time, Wasm 3.0 keeps nothing of a null reference's static type except its hierarchy. After this change, every engine stores a null as the bottom of that hierarchy (`nofunc`, `noextern` or `noexn`) with type index 0.",
+ "commits": [
+  {
+   "messageHeadline": "refactor(runtime): store every null as its hierarchy's bottom"
+  },
+  {
+   "messageHeadline": "fix(runtime): check the stored null form on decode, normalize host ar…"
+  },
+  {
+   "messageHeadline": "test(runtime): raw null cells, segment and initializer rows, host cal…"
+  }
+ ],
+ "mergeCommit": {
+  "oid": "7dec9ddeb028e4931404d82c03e672074db1c319"
+ },
+ "mergedAt": "2026-11-30T16:13:13Z",
+ "state": "MERGED"
+}

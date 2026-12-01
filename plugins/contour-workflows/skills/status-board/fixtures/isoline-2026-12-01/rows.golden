@@ -1,20 +1,20 @@
+P5 Compiler core + x86-64 running 20/21 109 h 2 m ago Task 20 · implement #32
+P6 arm64 backend running 14/17 17 h 2 m ago P6.15 waits on P5 merge +2
 P7 Code memory and platform running 16/20 61 h 2 m ago Task 6 · Task review · P7.19 waits on P5 merge
+P17a the C API for core modules (`wasm.h` + `isoline.h`) running 9/24 17 h 1 h 10 m ago P17a.10 waits on P5 merge +3
 P12 Component model async blocked 2/23 5.4 h 2 m ago blocked on P7 merge
 P19 C++26 reflection, annotations and contracts, with a fallback ready 12/17 18 h 2 m ago ready · T12 unblocked by P11 merge · 10:49 #15
-P5 Compiler core + x86-64 ready 19/21 63 h 2 m ago ready · unblocked by P3 merge · 17:07 #32
-P5c Fused component adapters waiting no plan — — after P5
-P6 arm64 backend waiting no plan — — after P5
-P8 AOT cache and CLI (core) waiting no plan — — after P5 · P7
-P5b Compiler language completion waiting no plan — — after P5 · P6 · P7
-P9 Contour integration waiting no plan — 6 d 17 h ago after migration session's out-of-process-everywhere work · P6 · P8 · P15a
+P5b Compiler language completion ready 1/29 2.0 h 2 m ago ready
+P5c Fused component adapters waiting no plan yet — — after P5
+P8 AOT cache and CLI (core) waiting no plan yet — — after P5 · P7
+P9 Contour integration waiting no plan yet — 6 d 17 h ago after migration session's out-of-process-everywhere work · P6 · P8 · P15a
 P15a Fuzzing for M-Contour waiting 0/6 46 m 4 d 16 h ago after P5 · P6 · P7 · P8
-P14 WASI 0.3 waiting no plan — 2 m ago after P12
-P16 Documentation site waiting no plan — — after P8 · P14
-P17 C API waiting no plan — — after P8 · P14
-P20a Garbage collection on the interpreters (Wasm 3.0 GC) waiting no plan — — after P5 · P6 · P7 · P8
-P20b Garbage collection in compiled code waiting no plan — — after P5 · P6 · P7 · P8 · P20a · P5b · P12
-P21 Threads (shared memory and atomics) waiting no plan — — after P5 · P6 · P7 · P8 · P12
-P15b 1.0 hardening and release waiting no plan — — after P5b · P15a · P20a · P20b · P21
+P14 WASI 0.3 waiting no plan yet — 2 m ago after P12
+P16 Documentation site waiting no plan yet — — after P8 · P14
+P20a Garbage collection on the interpreters (Wasm 3.0 GC) waiting no plan yet — — after P5 · P6 · P7 · P8
+P20b Garbage collection in compiled code waiting no plan yet — — after P5 · P6 · P7 · P8 · P20a · P5b · P12
+P21 Threads (shared memory and atomics) waiting no plan yet — — after P5 · P6 · P7 · P8 · P12
+P15b 1.0 hardening and release waiting no plan yet — — after P5b · P15a · P20a · P20b · P21
 P2 Full core language landed no plan — ✓ merged ≈ 17:07 #2
 P3 Runtime and embedding API landed no plan — ✓ merged ≈ 17:07 #4
 P18 C++ modules landed no plan — ✓ merged ≈ 17:07 #13

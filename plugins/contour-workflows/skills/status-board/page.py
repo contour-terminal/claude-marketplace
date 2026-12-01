@@ -345,7 +345,7 @@ def sub_line(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
             text += f' <span class="eta{over}">ETA {e(short(phase.eta, now))}</span>'
         if live:
             mine = [bl for bl in live if bl.holder == live[0].holder]
-            text += f" · {e(live[0].holder)} waits on {blocker_html(b, mine)}"
+            text += f"{' · ' if text else ''}{e(live[0].holder)} waits on {blocker_html(b, mine)}"
         return f'<span class="sub r">{text}</span>'
     if state == "blocked":
         return f'<span class="sub b">blocked on {blocker_html(b, live)}</span>'
@@ -384,7 +384,7 @@ def phase_time(phase: bd.Phase) -> str:
 
 def row(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
     done, total = bd.counts(b, phase)
-    count = f"{done}/{total}" if total else "no plan"
+    count = f"{done}/{total}" if total else ("no plan" if phase.landed else "no plan yet")  # a roadmap-only row
     silent = phase.state == "running" and phase.last_at and (now - phase.last_at).total_seconds() > bd.silence_limit(b, now) * 60
     if phase.state == "landed":
         age_html = '<span class="ago age">✓</span>'

@@ -1,0 +1,34 @@
+{
+ "body": "## Summary\n\nThe C API's foundation, the first of two steps (B1). It ships `isoline_c` as a library of its own over the C++ embedding API, with the standard `wasm.h` (wasm-c-api `9d6b937`) and an `isoline.h` for what `wasm.h` cannot say.",
+ "commits": [
+  {
+   "messageHeadline": "build(c): add the isoline_c library, its names, export rules and the …"
+  },
+  {
+   "messageHeadline": "build(c): link the shared C library over PIC twins, keep isoline_core…"
+  },
+  {
+   "messageHeadline": "build: add the msvc-wine-debug preset, real MSVC under wine"
+  },
+  {
+   "messageHeadline": "test(c): lint every C header alone, pin the ABI layout and the bounda…"
+  },
+  {
+   "messageHeadline": "feat(c): report errors as values with stable codes, details and a cau…"
+  },
+  {
+   "messageHeadline": "test(c): run the C API's tests against a hardened libc++"
+  },
+  {
+   "messageHeadline": "feat(c): implement wasm.h vectors"
+  },
+  {
+   "messageHeadline": "feat(c): implement wasm.h types, with v128, exnref and 64-bit limits"
+  }
+ ],
+ "mergeCommit": {
+  "oid": "e1455fc7f8100ba0cc78cbc7125840d842056cb8"
+ },
+ "mergedAt": "2026-11-27T17:23:56Z",
+ "state": "MERGED"
+}

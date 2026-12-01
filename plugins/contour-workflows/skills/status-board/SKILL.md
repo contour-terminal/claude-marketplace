@@ -127,8 +127,12 @@ $B import --plans <dir> --match 'isoline-*' [--roadmap FILE] [--discover ~/proje
 Run it with `--dry-run` first and show the owner the report; then the same command without it.
 Sources: the roadmap table (phases, goals, order, needs), each plan's tasks (review and rulings files
 as decisions; a plan split into `pNNa`/`pNNb` is skipped as superseded), SDD ledgers found under
-`--discover` (merged when a lane kept two), the 1.x time log (ids mapped by their `Task N:` title),
-a 1.x `STATUS.md` (land hints, notes, blockers, decisions, follow-ups) and `gh` PRs. Every event
+`--discover` (only those whose plan matches `--match`; merged when a lane kept two), the 1.x time log
+(ids mapped by their `Task N:` title; `Task 2a` is a part of plan Task 2 unless the plan has a 2a), a
+1.x `STATUS.md` (land hints, notes, blockers, decisions, follow-ups; side-lane rows matched to the
+log's side lanes) and `gh` PRs. A merged PR lands its phase only when no plan task but the last is
+left open after it; otherwise it marks done the tasks it holds — by its title or summary (`Tasks 5–9`,
+`Unit A`), its commits (a plan step's commit message), or the unit its ledger says it merged. Every event
 carries the source it came from: a second run appends nothing, and a better source later wins over
 an estimate (`≈` on the page) without rewriting anything. What cannot be inferred is listed in the
 report and in the page's **Import gaps** card; `$B import --ack N` dismisses one. A 1.x board: import

@@ -612,6 +612,17 @@ try:
         "#!/bin/sh\ncase \"$1 $2\" in\n"
         f"  \"pr list\") cat {acc}/gh/pr-list-isoline.json ;;\n"
         f"  \"pr view\") cat {acc}/gh/pr-view-$3.json ;;\n  *) exit 1 ;;\nesac\n", encoding="utf-8")
+    # Two lanes are git worktrees, as on the real machine: P17a's names the branch PR isoline#12 came
+    # from; P7's holds the commit its "Task 6 DONE <sha>" report line names.
+    for lane, branch in (("isoline-p17a-api", "feature/c-api"), ("isoline-p07", "feature/code-memory-platform")):
+        git("init", "-q", "-b", branch, cwd=acc / "projects" / lane)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "lane",
+            cwd=acc / "projects" / lane, env={**os.environ, "GIT_AUTHOR_DATE": "2026-12-01T14:20:00",
+                                              "GIT_COMMITTER_DATE": "2026-12-01T14:30:06"})
+    p7_ledger = next((acc / "projects" / "isoline-p07").rglob("progress.md"))
+    p7_head = git("rev-parse", "--short=8", "HEAD", cwd=acc / "projects" / "isoline-p07")
+    p7_ledger.write_text(p7_ledger.read_text(encoding="utf-8").replace("e5bb7064", p7_head), encoding="utf-8")
+    os.utime(p7_ledger, (fixed, fixed))
     irepo = tmp / "irepo"
     irepo.mkdir()
     git("init", "-q", cwd=irepo)
@@ -640,16 +651,46 @@ try:
     has("P5.20 → P5.17 in the id map", "P5.20 → P5.17", report)
     ok("P12 blocked on P7 (STATUS.md row)", ("blocked", "P7"), (b.phases["P12"].state, b.phases["P12"].waits_on[0].target))
     has("P15 skipped as superseded", "plan 2026-11-26-isoline-p15-hardening-release.md superseded by P15a, P15b? (skipped)", report)
-    ok("P14 and P17 split by their roadmap rows", (True, True), ("P14" in b.phases, "P17" in b.phases))
+    ok("P14 kept, P17 split by its plan into P17a", (True, False, True), ("P14" in b.phases, "P17" in b.phases, "P17a" in b.phases))
     gaps = [f"{g.ref} {g.text}" for g in b.gaps.values()]
     ok("the could-not-infer list", [
         "P15 plan 2026-11-26-isoline-p15-hardening-release.md superseded by P15a, P15b? (skipped)",
         "P9 depends on \"migration session's out-of-process-everywhere work\" — kept as ext: (map it to a pr: target?)",
-        "P5.4 log task \"Task 2a: lease, dispatch rows, view structs, prepareInstance\" — no plan task 2a; mapped to extra P5.log-4",
-        "P5.9 log task \"Task 2b: views wired to P4's memory generation\" — no plan task 2b; mapped to extra P5.log-9",
-        "P5 ledger names Task 2a (start): P5's plan has no task 2a — isoline-p05/…/progress.md:7",
-        "P5 ledger names Task 2b (start): P5's plan has no task 2b — isoline-p05/…/progress.md:26",
+        "P17a.10 blocker \"P8.F1\": P8 has no task F1 (kept as ext:)",
+        "None STATUS.md side-lane row \"Pace compile cache\" (landed): no time-log group names it; left out",
+        "None STATUS.md side-lane row \"OpenSSF Scorecard and CI resilience\" (landed): no time-log group names it; left out",
     ], gaps)
+    # discovery keeps to --match: another run's ledgers (contour's) are counted once, never listed
+    has("discovery skips the ledgers of plans outside --match", "note: discover: skipped 2 ledgers whose plan does not match 'isoline-*'", report)
+    ok("... and lists none of them", [], [line for line in report.splitlines() if "no such phase" in line or "names no plan" in line])
+    # a merged PR lands only what it contains
+    ok("P5b: PR #28 (Task 1 by its commit) lands Task 1, not the phase", (None, (1, 29), "done", "ready"),
+       (b.phases["P5b"].landed, bd.counts(b, b.phases["P5b"]), b.tasks["P5b.1"].state, b.tasks["P5b.0"].state))
+    has("... said so in the report", "note: P5b: PR isoline#28 lands Task 1, not the phase", report)
+    ok("... and is not P5b's landing PR, so sync never lands P5b on it", None, b.phases["P5b"].pr)
+    ok("P17a: Units A and B1 merged, 9 of 24 tasks, Task 10 blocked in progress", (None, (9, 24), "blocked", "running"),
+       (b.phases["P17a"].landed, bd.counts(b, b.phases["P17a"]), b.tasks["P17a.10"].state, b.phases["P17a"].state))
+    has("... PR #9 by its title's unit", "note: P17a: PR isoline#9 lands Unit A (Tasks 1–4), not the phase", report)
+    has("... PR #12 by the unit its ledger names", "note: P17a: PR isoline#12 lands Unit B1 (Tasks 5–9), not the phase", report)
+    # side lanes are side lanes: matched to their STATUS.md rows, reported apart from the phases
+    ok("VF and FIX are landed side lanes", [("side", "landed", "isoline#8"), ("side", "landed", "isoline#10")],
+       [(b.phases[p].group, b.phases[p].state, b.phases[p].land_pr) for p in ("VF", "FIX")])
+    side_at = report.splitlines().index("side lanes (3):")
+    ok("... listed after the phases", ["FIX", "VF", "X"],
+       sorted(line.split()[0] for n, line in enumerate(report.splitlines()) if line[:3] in ("FIX", "VF ", "X  ") and n > side_at))
+    # a roadmap row with no plan is no phase of zero tasks
+    has("P5c is roadmap-only in the report", "P5c  waiting no plan yet ", report)
+    # a phase with a task in progress runs, even while that task waits
+    ok("P6 runs while Task 15 (part 1 done) waits on P5", ("running", "blocked", (14, 17)),
+       (b.phases["P6"].state, b.tasks["P6.15"].state, bd.counts(b, b.phases["P6"])))
+    ok("P7.6's report line (DONE <sha>, a git commit) never ends the task", ("running", None),
+       (b.tasks["P7.6"].state, b.tasks["P7.6"].end))
+    # letter-suffixed log and ledger tasks are parts of their plan task; P5's final review runs Task 20
+    ok("P5.2 spans its parts 2a and 2b", ("done", t("2026-11-27 04:10:12"), t("2026-11-27 12:09:16")),
+       (b.tasks["P5.2"].state, b.tasks["P5.2"].start.at, b.tasks["P5.2"].end.at))
+    has("... in the id map", "P5.9 → P5.2 (part 2b)", report)
+    ok("P5 20/21, running its final task", ((20, 21), "running", "running"),
+       (bd.counts(b, b.phases["P5"]), b.tasks["P5.20"].state, b.phases["P5"].state))
     ok("decisions from STATUS.md, rulings, ledgers and cross-plan notes", True, len(b.decisions) > 40)
     ok("follow-ups from STATUS.md", 4, len(b.followups))
     count = bd.read_log(istore).seq
@@ -658,7 +699,6 @@ try:
     ok("... and the store did not grow", count, bd.read_log(istore).seq)
     ok("the 1.x STATUS.md and time log are archived beside the store", [True, True],
        [(istore / "archive" / name).is_file() for name in ("STATUS.md", "times.jsonl")])
-    p7_ledger = next((acc / "projects" / "isoline-p07").rglob("progress.md"))
     ok("P7.10's done time is an estimate before", "estimate", b.tasks["P7.10"].end.prov)
     with p7_ledger.open("a", encoding="utf-8") as f:
         f.write("2026-11-29 12:30:00 Task 10: complete (stamped by the acceptance test)\n")

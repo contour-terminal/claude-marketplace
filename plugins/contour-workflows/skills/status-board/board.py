@@ -1088,6 +1088,9 @@ def phase_state(b: Board, phase: Phase, phase_live: list[Blocker]) -> str:
         return "blocked"
     if not started and (phase_live or every_remaining_blocked):
         return "waiting"
+    # a task begun and not finished keeps its phase running while it waits (P6.15's part 2 on P5's merge)
+    if any(t.start is not None and t.state == "blocked" and not t.extra for t in tasks):
+        return "running"
     ever_blocked = any(bl.holder == phase.id or b.phase_of(bl.holder) is phase
                        for bl in b.all_blockers)
     if started or ever_blocked:

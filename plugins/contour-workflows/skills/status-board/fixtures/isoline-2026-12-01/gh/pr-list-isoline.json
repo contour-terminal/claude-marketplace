@@ -1,25 +1,23 @@
 [
  {
-  "createdAt": "2026-11-25T23:08:42Z",
-  "headRefName": "feature/foundation",
-  "mergeCommit": {
-   "oid": "2bca338741adffd130fc976a92a437482e6ae280"
-  },
-  "mergedAt": "2026-11-26T02:50:55Z",
-  "number": 1,
-  "state": "MERGED",
-  "title": "feat: Isoline foundation \u2014 decoder, validator, reference interpreter, Wasm 2.0 scalar spec suite"
+  "createdAt": "2026-11-30T22:07:24Z",
+  "headRefName": "feature/compiler-x86-64",
+  "mergeCommit": null,
+  "mergedAt": null,
+  "number": 32,
+  "state": "OPEN",
+  "title": "feat(compiler): optimizing x86-64 compiler (phase 5)"
  },
  {
-  "createdAt": "2026-11-29T09:05:22Z",
-  "headRefName": "feature/component-model",
+  "createdAt": "2026-11-30T11:01:37Z",
+  "headRefName": "feature/compiler-language-completion",
   "mergeCommit": {
-   "oid": "b536e2cc23be05ddd5df41a27b38eb2d6242f442"
+   "oid": "7dec9ddeb028e4931404d82c03e672074db1c319"
   },
-  "mergedAt": "2026-12-01T09:49:07Z",
-  "number": 22,
+  "mergedAt": "2026-11-30T16:13:13Z",
+  "number": 28,
   "state": "MERGED",
-  "title": "feat: Isoline P11 \u2014 component model (synchronous)"
+  "title": "refactor(runtime): store every null as its hierarchy's bottom"
  },
  {
   "createdAt": "2026-11-29T14:13:07Z",
@@ -30,15 +28,50 @@
   "mergedAt": "2026-11-29T19:58:48Z",
   "number": 23,
   "state": "MERGED",
-  "title": "feat: Isoline P4 \u2014 fast interpreter, faster than WAMR on every shipped build"
+  "title": "feat: Isoline P4 — fast interpreter, faster than WAMR on every shipped build"
  },
  {
-  "createdAt": "2026-11-30T22:07:24Z",
-  "headRefName": "feature/compiler-x86-64",
-  "mergeCommit": null,
-  "mergedAt": null,
-  "number": 32,
-  "state": "OPEN",
-  "title": "feat(compiler): optimizing x86-64 compiler (phase 5)"
+  "createdAt": "2026-11-29T09:05:22Z",
+  "headRefName": "feature/component-model",
+  "mergeCommit": {
+   "oid": "b536e2cc23be05ddd5df41a27b38eb2d6242f442"
+  },
+  "mergedAt": "2026-12-01T09:49:07Z",
+  "number": 22,
+  "state": "MERGED",
+  "title": "feat: Isoline P11 — component model (synchronous)"
+ },
+ {
+  "createdAt": "2026-11-27T13:13:38Z",
+  "headRefName": "feature/c-api",
+  "mergeCommit": {
+   "oid": "e1455fc7f8100ba0cc78cbc7125840d842056cb8"
+  },
+  "mergedAt": "2026-11-27T17:23:56Z",
+  "number": 12,
+  "state": "MERGED",
+  "title": "feat(c): the C API's foundation: library, errors, vectors and types"
+ },
+ {
+  "createdAt": "2026-11-27T04:30:35Z",
+  "headRefName": "feature/embedding-api-for-c",
+  "mergeCommit": {
+   "oid": "b50de783cf7ff9f6423c79b75e9700fb2f5d798b"
+  },
+  "mergedAt": "2026-11-27T05:04:24Z",
+  "number": 9,
+  "state": "MERGED",
+  "title": "Embedding API: everything the C API needs (P17a Unit A)"
+ },
+ {
+  "createdAt": "2026-11-25T23:08:42Z",
+  "headRefName": "feature/foundation",
+  "mergeCommit": {
+   "oid": "2bca338741adffd130fc976a92a437482e6ae280"
+  },
+  "mergedAt": "2026-11-26T02:50:55Z",
+  "number": 1,
+  "state": "MERGED",
+  "title": "feat: Isoline foundation — decoder, validator, reference interpreter, Wasm 2.0 scalar spec suite"
  }
 ]
