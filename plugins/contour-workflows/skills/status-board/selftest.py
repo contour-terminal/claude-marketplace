@@ -40,6 +40,7 @@ if hasattr(time, "tzset"):
     time.tzset()
 
 import board as bd  # noqa: E402
+import page  # noqa: E402
 
 NOW = datetime.datetime(2026, 12, 1, 17, 10, 0)
 PAGE_BUDGET = 150 * 1024
@@ -255,6 +256,73 @@ for text, expected in LEDGER_LINES:
     ok(f"ledger line: {text[:40]}", expected, (line.task, line.verb, bd.when(line.at) or None, bd.fix_rounds_in(line.rest)))
 ok("a minute-only stamp is an estimate", "estimate", bd.parse_ledger_line(1, "2026-11-27 19:56: Task 1 DONE x").prov)
 
+def check_page(html_text: str, label: str, hash_value: str, anchors: tuple = ()):
+    """What every rendered page must be: balanced, self-contained, anchored, themed."""
+    class Parser(HTMLParser):
+        VOID = {"meta", "br", "img", "input", "link", "hr"}
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.stack: list[str] = []
+            self.errors: list[str] = []
+            self.ids: set[str] = set()
+            self.hrefs: list[str] = []
+            self.urls: list[str] = []
+            self.rows: list[str] = []
+            self._in_summary = 0
+            self._text: list[str] = []
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if a.get("id"):
+                if a["id"] in self.ids:
+                    self.errors.append(f"duplicate id {a['id']}")
+                self.ids.add(a["id"])
+            if tag == "a" and a.get("href", "").startswith("#"):
+                self.hrefs.append(a["href"][1:])
+            for v in a.values():
+                if v and re.search(r"https?://", v):
+                    self.urls.append(v)
+            if tag == "summary" and self.stack and self.stack[-1] == "details" and "phase" in (self._last_details or ""):
+                self._in_summary += 1
+                self._text = []
+            if tag == "details":
+                self._last_details = a.get("class", "")
+            if tag not in self.VOID:
+                self.stack.append(tag)
+
+        _last_details = ""
+
+        def handle_endtag(self, tag):
+            if tag in self.VOID:
+                return
+            if not self.stack or self.stack[-1] != tag:
+                self.errors.append(f"</{tag}> closes <{self.stack[-1] if self.stack else None}>")
+                return
+            self.stack.pop()
+            if tag == "summary" and self._in_summary:
+                self._in_summary -= 1
+                self.rows.append(" ".join("".join(self._text).split()))
+
+        def handle_data(self, data):
+            if self._in_summary:
+                self._text.append(data + " ")
+            for url in re.findall(r"https?://\S+", data):
+                self.urls.append(url)
+
+    parser = Parser()
+    parser.feed(html_text)
+    ok(f"{label}: the page parses with balanced tags", [], parser.errors + ([f"unclosed {parser.stack}"] if parser.stack else []))
+    ok(f"{label}: no http URL but artifact links", [], [u for u in parser.urls if not u.startswith("https://claude.ai/artifact/")])
+    ok(f"{label}: every #anchor target exists", [], sorted({h for h in parser.hrefs if h not in parser.ids}))
+    for anchor_id in anchors:
+        ok(f"{label}: anchor #{anchor_id} exists", True, anchor_id in parser.ids)
+    has(f"{label}: the page carries its hash for the post-artifact hook", f'<meta name="board-hash" content="{hash_value}">', html_text)
+    has(f"{label}: theme tokens: dark under prefers-color-scheme", ':root:not([data-theme="light"])', html_text)
+    has(f"{label}: theme tokens: forced dark", ':root[data-theme="dark"]', html_text)
+    has(f"{label}: folds are remembered, storage guarded", "try { localStorage.setItem", html_text)
+
+    return parser
 
 
 # =================================================================================================
@@ -420,6 +488,20 @@ try:
     rc, _, err = run(["--board", str(newer), "phase", "add", "P1", "x"], clock, env)
     ok("a newer schema refuses writes", (1, True), (rc, "schema 3" in err))
 
+    # Render, the publish line, and auto-render after every event.
+    out_page = tmp / "scratch" / "status-board.html"
+    rc, out, _ = run(["-C", R, "render", "--out", str(out_page)], clock, env)
+    has("render prints the publish line for a first publish", f'publish: {out_page} → {bd.NEW_ARTIFACT}', out)
+    rc, out, _ = run(["-C", R, "published", "--url", "https://claude.ai/artifact/AbC123"], clock, env)
+    ok("published records the url", (0, True), (rc, "AbC123" in out))
+    rc, out, _ = run(["-C", R, "check"], clock, env)
+    ok("check is silent when the page is current", "", out)
+    clock.tick()
+    rc, out, _ = run(["-C", R, "note", "P7", "auto-rendered"], clock, env)
+    has("an event auto-renders and names the publish", "publish: " + str(out_page) + " → https://claude.ai/artifact/AbC123", out)
+    has("the auto-rendered page holds the new note", "auto-rendered", out_page.read_text(encoding="utf-8"))
+
+    check_page(out_page.read_text(encoding="utf-8"), "CLI page", bd.read_log(store).hash, ("p7", "p7-t1", "p5", "p7-t3"))
 
 except StopIteration:
     pass
@@ -432,6 +514,7 @@ finally:
 
 
 SOURCES = [HERE / "board.py", Path(__file__).resolve()]
+SOURCES.append(HERE / "page.py")
 for source in SOURCES:
     try:
         ast.parse(source.read_text(encoding="utf-8"), feature_version=(3, 9))
