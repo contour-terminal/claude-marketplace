@@ -258,7 +258,8 @@ METER_ORDER = {"d": 0, "r": 1, "b": 2, "y": 3}
 # The page budget (150 KB for a whole run) is kept by what is left out, not by trimming text:
 KEEP_DECISIONS = 5     # decisions shown open; the rest up to PAGE_DECISIONS fold behind "show more"
 PAGE_DECISIONS = 25    # decisions on the page at all; older ones are counted and left to `board.py log`
-KEEP_NOTES = 4
+TIMELINE_GAP = .0025   # the thinnest timeline bar (.25 %): spans closer than this merge into one
+KEEP_NOTES = 4          # a running phase's latest notes; any other open phase shows its latest one
 
 e = html.escape
 
@@ -414,10 +415,11 @@ def chips(b: bd.Board, phase: bd.Phase) -> str:
         prefix = "" if bl.holder == phase.id else f"T{bl.holder.split('.', 1)[1]} → "
         if bl.cleared or bl.waived:
             inner = f"{prefix}{phrase} ✓" if bl.cleared else f"{prefix}{phrase} · started ahead"
-            waits.append(f'<span class="chip ok">{e(inner)}</span>')
+            chip = f'<span class="chip ok">{e(inner)}</span>'
         else:
-            inner = link(phrase, href)
-            waits.append(f'<span class="chip blk">{e(prefix)}{inner}</span>')
+            chip = f'<span class="chip blk">{e(prefix)}{link(phrase, href)}</span>'
+        if chip not in waits:  # a task held twice on one target says it once
+            waits.append(chip)
     unblocks = [f'<a class="chip" href="#{bd.anchor(p)}">{e(p)}</a>' for p in phase.unblocks]
     if not waits and not unblocks:
         return ""
@@ -549,7 +551,8 @@ def strip_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
 
 
 def notes_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
-    notes = sorted(phase.notes, key=lambda n: n.at, reverse=True)[:KEEP_NOTES]
+    keep = KEEP_NOTES if phase.state == "running" else 1
+    notes = sorted(phase.notes, key=lambda n: n.at, reverse=True)[:keep]
     if not notes:
         return ""
     changes = [t.start.at for t in (b.tasks[r] for r in phase.tasks) if t.start] + \
@@ -585,8 +588,9 @@ def body(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
     if closed:
         return f'<div class="pbody"><dl class="kv">{kv_html}</dl>{kept_anchors(b, [b.tasks[r] for r in phase.tasks])}</div>'
     goal = f'<p class="goal">{e(phase.goal)}</p>' if phase.goal else ""
+    strip = strip_html(b, phase, now) if phase.state == "running" else ""  # the others are as compact as a waiting one
     return (f'<div class="pbody">{goal}{chips(b, phase)}<dl class="kv">{kv_html}</dl>'
-            f'{tasks_html(b, phase, now)}{strip_html(b, phase, now)}{notes_html(b, phase, now)}</div>')
+            f'{tasks_html(b, phase, now)}{strip}{notes_html(b, phase, now)}</div>')
 
 
 def stat(label: str, value: str, sub: str = "", cls: str = "", bar: float | None = None) -> str:
@@ -698,8 +702,8 @@ def timeline(b: bd.Board, phases: list[bd.Phase], now: datetime.datetime) -> str
     out = []
     for _, phase, spans in sorted(rows, key=lambda r: r[0]):
         merged: list[list] = []
-        for s, t in sorted(spans):
-            if merged and s <= merged[-1][1]:
+        for s, t in sorted(spans):  # a gap narrower than the thinnest bar draws as no gap: one segment
+            if merged and (s - merged[-1][1]).total_seconds() <= span * TIMELINE_GAP:
                 merged[-1][1] = max(merged[-1][1], t)
             else:
                 merged.append([s, t])

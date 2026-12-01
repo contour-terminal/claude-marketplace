@@ -2344,11 +2344,22 @@ SHELL_OPERATORS = frozenset({"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "{
 PYTHON = re.compile(r"^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$")
 ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 EXPANSION = re.compile(r"^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$")
-# Programs that run the command after them, and their options that take a value: `env -u X python3 board.py`.
-COMMAND_PREFIXES: dict[str, frozenset] = {
-    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
-    "time": frozenset({"-f", "--format", "-o", "--output"}),
-    "command": frozenset(), "exec": frozenset({"-a"}), "nohup": frozenset(), "nice": frozenset({"-n"}),
+# Words that run the command after them: their options that take a value, and how many plain arguments
+# come before that command (`timeout 600 $B …`). Shell keywords that start a command (`if`, `do`) are rows.
+@dataclasses.dataclass(frozen=True)
+class CommandPrefix:
+    valued: frozenset = frozenset()
+    operands: int = 0
+
+
+COMMAND_PREFIXES: dict[str, CommandPrefix] = {
+    "env": CommandPrefix(frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})),
+    "time": CommandPrefix(frozenset({"-f", "--format", "-o", "--output"})),
+    "timeout": CommandPrefix(frozenset({"-s", "--signal", "-k", "--kill-after"}), operands=1),
+    "nice": CommandPrefix(frozenset({"-n", "--adjustment"})),
+    "command": CommandPrefix(), "exec": CommandPrefix(frozenset({"-a"})), "nohup": CommandPrefix(),
+    "if": CommandPrefix(), "then": CommandPrefix(), "else": CommandPrefix(), "elif": CommandPrefix(),
+    "while": CommandPrefix(), "until": CommandPrefix(), "do": CommandPrefix(),
 }
 # python's own options: those that take a value, and those after which no script file follows.
 PYTHON_VALUED = frozenset({"-X", "-W", "-Q"})
@@ -2376,49 +2387,80 @@ class Invocation:
         return None
 
 
-def shell_text(command: str) -> str:
-    """`command` as one line for shlex: backslash-newlines joined, comments cut (a '#' that starts a word,
-    outside quotes), and every other unquoted newline a ';'."""
+HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([\w.-]+)\2")
+
+
+def shell_statements(command: str) -> list[str]:
+    """`command`'s statements, one string each for shlex: split at unquoted newlines and ';', with
+    backslash-newlines joined, comments cut (a '#' that starts a word, outside quotes) and heredoc bodies
+    left out. A quote left open drops only the statement it opened in: the next line starts afresh."""
     out: list[str] = []
+    cur: list[str] = []
     quote = None
+    opened = (0, 0)  # where the open quote began, and how many statements were whole then
+    heredocs: list[tuple[str, bool]] = []
     i = 0
     while i < len(command):
         c = command[i]
         nxt = command[i + 1] if i + 1 < len(command) else ""
         if c == "\\" and quote != "'" and nxt:
             if nxt != "\n":
-                out.append(c + nxt)
+                cur.append(c + nxt)
             i += 2
             continue
+        m = HEREDOC.match(command, i) if not quote and c == "<" else None
         if quote:
             quote = None if c == quote else quote
-            out.append(c)
+            cur.append(c)
         elif c in "\"'":
             quote = c
-            out.append(c)
-        elif c == "#" and (not out or out[-1][-1] in " \t;&|()"):
+            opened = (i, len(out))
+            cur.append(c)
+        elif c == "#" and (not cur or cur[-1][-1] in " \t;&|()"):
             while i < len(command) and command[i] != "\n":
                 i += 1
             continue
+        elif m and not command.startswith("<<<", i):
+            heredocs.append((m.group(3), m.group(1) == "-"))
+            i = m.end()
+            continue
+        elif c in "\n;":
+            out.append("".join(cur))
+            cur = []
+            if c == "\n":
+                for delimiter, tabs in heredocs:  # each body runs to a line that is its delimiter
+                    while i < len(command):
+                        end = command.find("\n", i + 1)
+                        end = len(command) if end < 0 else end
+                        line = command[i + 1:end]
+                        i = end
+                        if (line.lstrip("\t") if tabs else line) == delimiter:
+                            break
+                heredocs = []
         else:
-            out.append(" ; " if c == "\n" else c)
+            cur.append(c)
         i += 1
-    return "".join(out)
+    if quote:
+        rest = command.find("\n", opened[0])
+        return out[:opened[1]] + (shell_statements(command[rest + 1:]) if rest >= 0 else [])
+    out.append("".join(cur))
+    return [statement for statement in out if statement.strip()]
 
 
 def _program(argv: list[str], assignments: dict) -> list[str] | None:
     """The words after board.py when `argv` (its assignments taken) runs it, through env/time/… prefixes
     and python's options; None when it does not."""
     while argv and Path(argv[0]).name in COMMAND_PREFIXES:
-        valued = COMMAND_PREFIXES[Path(argv[0]).name]
+        prefix = COMMAND_PREFIXES[Path(argv[0]).name]
         argv = argv[1:]
         while argv and (argv[0].startswith("-") or ASSIGNMENT.match(argv[0])):
             word = argv.pop(0)
             if ASSIGNMENT.match(word):
                 key, _, value = word.partition("=")
                 assignments[key] = value
-            elif word in valued and argv:
+            elif word in prefix.valued and argv:
                 argv.pop(0)
+        argv = argv[prefix.operands:]
     if argv and Path(argv[0]).name == "board.py":
         return argv[1:]
     if not argv or not PYTHON.match(Path(argv[0]).name):
@@ -2435,37 +2477,45 @@ def _program(argv: list[str], assignments: dict) -> list[str] | None:
 
 def board_invocations(command: str) -> list[Invocation]:
     """The simple commands whose program is board.py: argv[0] is board.py, or python with board.py as its
-    script, behind any env/time/nice prefix. `$B` and `${B}` resolve against the assignments the same
-    command made before (SKILL.md's `B="python3 …/board.py"`). A command that only mentions board.py
-    (grep, cat, echo, an editor) is none of them."""
-    lexer = shlex.shlex(shell_text(command), posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        words = list(lexer)
-    except ValueError:
-        return []
-    simple: list[list[str]] = [[]]
-    for word in words:
-        if word in SHELL_OPERATORS:
-            simple.append([])
-        else:
-            simple[-1].append(word)
-    variables: dict[str, str] = {}
+    script, behind any env/time/timeout/nice prefix or if/do keyword. `$B` and `${B}` resolve against the
+    assignments the same command made before (SKILL.md's `B="python3 …/board.py"`), and exported variables
+    reach every later invocation's environment. A command that only mentions board.py (grep, cat, echo, an
+    editor) is none of them."""
+    simple: list[list[str]] = []
+    for statement in shell_statements(command):
+        lexer = shlex.shlex(statement, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        try:
+            words = list(lexer)
+        except ValueError:
+            continue
+        simple.append([])
+        for word in words:
+            if word in SHELL_OPERATORS:
+                simple.append([])
+            else:
+                simple[-1].append(word)
+    variables: dict[str, str] = {}  # shell variables: what `$B` expands to
+    exported: dict[str, str] = {}   # and those exported: the environment of every later command
     out = []
     for argv in simple:
         if argv and argv[0] == "export":
             argv = argv[1:]
             if all(ASSIGNMENT.match(w) for w in argv):
-                variables.update(w.partition("=")[::2] for w in argv)
+                pairs = dict(w.partition("=")[::2] for w in argv)
+                variables.update(pairs)
+                exported.update(pairs)
                 continue
-        assignments = {}
+        local = {}
         while argv and ASSIGNMENT.match(argv[0]):
             key, _, value = argv.pop(0).partition("=")
-            assignments[key] = value
-        if not argv:
-            variables.update(assignments)  # `B=…` alone sets a shell variable for the commands after it
+            local[key] = value
+        if not argv:  # `B=…` alone sets a variable (and the exported value, if it was exported)
+            variables.update(local)
+            exported.update({k: v for k, v in local.items() if k in exported})
             continue
+        assignments = {**exported, **local}
         expanded = []
         for word in argv:
             m = EXPANSION.match(word)
@@ -2547,13 +2597,10 @@ def calm(env: dict, session: str | None) -> None:
 
 
 def tool_failed(payload: dict) -> bool:
-    """Whether the tool call the hook reports failed: an error flag, a non-zero exit code, or an error."""
+    """Whether the call the hook reports did not complete. PostToolUse fires only for a call that did not
+    fail, so an interruption is the one case left to tell."""
     response = payload.get("tool_response")
-    if not isinstance(response, dict):
-        return False
-    if response.get("is_error") or response.get("isError") or response.get("interrupted") or response.get("error"):
-        return True
-    return any(response.get(key) not in (None, 0) for key in ("exit_code", "exitCode", "returnCode", "return_code"))
+    return isinstance(response, dict) and bool(response.get("interrupted"))
 
 
 def lane_session(env: dict, session: str | None) -> bool:
@@ -2632,16 +2679,15 @@ def hook_post_artifact(payload: dict, env: dict, now: datetime.datetime, out) ->
 
 
 def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out) -> None:
-    """prompt and stop: the staleness line, for the page's owner. Stop blocks only the owner, and only on
-    a stale signal; another attached session gets at most a systemMessage, and no prompt line."""
+    """prompt and stop: the staleness line, for the page's owner only. Stop blocks the owner on a stale
+    signal, and warns it otherwise; any other attached session, a lane's included, hears nothing."""
     session = payload.get("session_id")
     board_dir = attached_board(env, session, now)
     if board_dir is None:
         return
     if mode == "stop" and payload.get("stop_hook_active"):
         return
-    owner = session is not None and read_json(board_dir / PUBLISH, {}).get("owner") == session
-    if mode == "prompt" and not owner:
+    if session is None or read_json(board_dir / PUBLISH, {}).get("owner") != session:
         return
     b = load(board_dir)
     sigs = signals(board_dir, b, now, with_git=(mode != "stop"))
@@ -2650,7 +2696,7 @@ def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out)
     line = check_line(board_dir, sigs, b)
     if mode == "prompt":
         out(line)
-    elif owner and any(s.severity == "stale" for s in sigs):
+    elif any(s.severity == "stale" for s in sigs):
         out(json.dumps({"decision": "block", "reason": line}))
     else:
         out(json.dumps({"systemMessage": line}))

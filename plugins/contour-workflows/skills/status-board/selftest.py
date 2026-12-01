@@ -335,6 +335,7 @@ rows = BASE + [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
                ("phase.add", "P3", {"name": "Three", "needs": ["P1"]}, "2026-12-01 09:00:00"),
                ("plan.import", "P3", {"path": "p3.md", "tasks": [["1", "first of three"], ["2", "second"]]}, "2026-12-01 09:00:00"),
                ("task.start", "P2.1", {}, "2026-12-01 09:01:00"), ("task.done", "P2.1", {}, "2026-12-01 09:02:00"),
+               ("note", "P2", {"text": "older note"}, "2026-12-01 09:03:00"), ("note", "P2", {"text": "newest note"}, "2026-12-01 09:04:00"),
                ("block", "P2", {"id": "B1", "on": "owner:a decision", "what": "w"}, "2026-12-01 09:05:00")]
 structure = bd.fold(log_of(rows))
 structure_html = page.render(structure, NOW)
@@ -346,6 +347,11 @@ for pid, state, line in (("P2", "blocked", "1 to go · next: 2 y"), ("P3", "wait
     html_of = html_of[:html_of.find("</details>")]
     ok(f"a {state} phase's unstarted tasks are a count and the next task's title", (state, True, 0),
        (bd.derive(structure, NOW).phases[pid].state, line in html_of, len(re.findall(rf'<li id="{pid.lower()}-t', html_of))))
+
+p2_html = structure_html[structure_html.find('id="p2"'):]
+p2_html = p2_html[:p2_html.find("</details>")]
+ok("a blocked phase is compact: no task strip, only its newest note", (False, True, False),
+   ('class="strip"' in p2_html, "newest note" in p2_html, "older note" in p2_html))
 
 def check_page(html_text: str, label: str, hash_value: str, anchors: tuple = ()):
     """What every rendered page must be: balanced, self-contained, anchored, themed."""
@@ -421,9 +427,15 @@ def check_page(html_text: str, label: str, hash_value: str, anchors: tuple = ())
 # =================================================================================================
 
 
+# The live run's shape (2026-12-01): phases by state, and per state (plan tasks, tasks done).
+LIVE_SHAPE = (("landed", 11, 16, 16), ("running", 3, 18, 8), ("blocked", 5, 18, 2), ("ready", 2, 17, 11),
+              ("waiting", 8, 14, 0))
+
+
 def synthetic_rows() -> tuple[list[tuple], datetime.datetime]:
-    """A board shaped like the live run: 25 phases (10 landed, 3 running, 5 blocked, 7 waiting), about 230
-    open tasks, 375 decisions and 4,000 events."""
+    """A board shaped like the live run: 29 phases (11 landed, 3 running, 5 blocked, 2 ready, 8 waiting),
+    about 230 open tasks, 375 decisions and 4,000 events. A started phase carries what a live one does: a
+    branch, fix rounds, idle stalls, long notes, and blockers on several of its tasks."""
     rows: list[tuple] = []
     clock = [t("2026-11-01 08:00:00")]
 
@@ -431,58 +443,72 @@ def synthetic_rows() -> tuple[list[tuple], datetime.datetime]:
         clock[0] += datetime.timedelta(minutes=minutes)
         return bd.when(clock[0])
 
-    def shape(p: int) -> tuple[str, int, int]:
-        """(state, plan tasks, tasks done) of phase p."""
-        if p <= 10:
-            return "landed", 16, 16
-        if p <= 13:
-            return "running", 18, 8
-        return ("blocked", 18, 2) if p <= 18 else ("waiting", 18, 0)
-
+    shapes = [(state, size, done) for state, count, size, done in LIVE_SHAPE for _ in range(count)]
+    running = [p for p, (state, _, _) in enumerate(shapes, 1) if state == "running"]
     rows.append(("board.init", None, {"title": "Synthetic run", "name": "synthetic"}, at()))
-    for p in range(1, 26):
-        state, size, _ = shape(p)
-        needs = [f"P{p - 1}"] if p <= 10 and p % 3 == 0 else [f"P{11 + p % 3}"] if state == "waiting" else []
+    for p, (state, size, _) in enumerate(shapes, 1):
+        needs = [f"P{p - 1}"] if state == "landed" and p % 3 == 0 else \
+            [f"P{running[p % 3]}", f"P{running[(p + 1) % 3]}"] if state == "waiting" else []
         rows.append(("phase.add", f"P{p}", {"name": f"Phase {p}: a name of an ordinary length", "needs": needs,
-                                            "goal": "What this phase delivers, in one sentence of a plan's usual length."}, at(0)))
+                                            "goal": "What this phase delivers, in one sentence of a plan's usual "
+                                                    "length, naming the parts a reader looks for."}, at(0)))
         rows.append(("plan.import", f"P{p}", {"path": f"p{p}.md", "tasks": [
             [str(n), f"Task {n} of phase {p}, titled the way a plan titles its tasks"] for n in range(1, size + 1)]}, at(0)))
     decided = 0
     blocker = 0
-    for p in range(1, 26):
-        state, _, done = shape(p)
+    for p, (state, _, done) in enumerate(shapes, 1):
+        if state != "waiting":
+            rows.append(("phase.set", f"P{p}", {"branch": f"feature/phase-{p}-of-the-run"}, at(0)))
         for n in range(1, done + 1):
             ref = f"P{p}.{n}"
-            rows.append(("task.start", ref, {}, at()))
+            rows.append(("task.start", ref, {}, at(75)))  # tasks are hours apart: the timeline draws each
             rows.append(("task.step", ref, {"step": "implement", "title": "Implement", "kind": "implement"}, at()))
             rows.append(("task.step-done", ref, {"step": "implement"}, at(20)))
             rows.append(("task.report", ref, {}, at()))
+            if n % 2 == 0:
+                rows.append(("task.fix", ref, {}, at()))
             rows.append(("task.step", ref, {"step": "review", "title": "Review", "kind": "review"}, at()))
             rows.append(("task.step-done", ref, {"step": "review", "note": "spec PASS, quality PASS"}, at(15)))
             rows.append(("task.done", ref, {"note": "review clean after 1 fix round"}, at()))
             if n % 3 == 0:
-                rows.append(("note", f"P{p}", {"text": f"Task {n} merged into the lane; gates green on every preset."}, at()))
+                rows.append(("note", f"P{p}", {"text": f"Task {n} merged into the lane; gates green on every preset, "
+                                                       "coverage unchanged, and the review found nothing left open."}, at()))
             if decided < 375 and n % 2 == 0:
                 for _ in range(3):
                     decided += 1
                     rows.append(("decide", None, {"text": f"Ruling {decided}: keep the table the single source; "
                                                           "a sixth case is a row, never a branch.",
                                                   "by": "ruling", "phase": f"P{p}"}, at()))
+        if state in ("blocked", "ready"):
+            since = bd.when(clock[0])
+            rows.append(("idle", f"P{p}", {"since": since, "what": "build ended unnoticed — nudged"}, at(40)))
+            rows.append(("note", f"P{p}", {"text": "Fix round 1 paused for the night at a pushed head; CI ran the "
+                                                   "GCC and coverage rows, all green but one false positive in a "
+                                                   "file another phase owns, which its own CI rows pass."}, at()))
         if state == "landed":
             rows.append(("phase.land", f"P{p}", {"pr": f"isoline#{p}"}, at()))
         elif state == "running":
             rows.append(("task.start", f"P{p}.{done + 1}", {}, at()))
         elif state == "blocked":
+            for n in range(done + 1, done + 4):
+                blocker += 1
+                rows.append(("block", f"P{p}.{n}", {"id": f"B{blocker}", "on": f"P{running[n % 3]}",
+                                                    "what": "this task needs the running phase's merge first"}, at()))
             blocker += 1
-            rows.append(("block", f"P{p}", {"id": f"B{blocker}", "on": f"P{11 + p % 3}",
+            rows.append(("block", f"P{p}", {"id": f"B{blocker}", "on": f"P{running[p % 3]}",
                                             "what": "its next task needs the running phase's merge"}, at()))
     while decided < 375:
         decided += 1
-        rows.append(("decide", None, {"text": f"Ruling {decided}: late.", "by": "owner"}, at()))
+        rows.append(("decide", None, {"text": f"Ruling {decided}: the backward-copy bar is the later phase's, not "
+                                              "this one's — the kernel is the interpreter's copy path.",
+                                      "by": "ruling", "phase": f"P{running[decided % 3]}"}, at()))
+    for n in range(1, 7):
+        rows.append(("import.unresolved", f"P{n}", {"id": str(n), "text": f"STATUS.md side-lane row {n} (landed): "
+                                                                     "no time-log group names it; left out"}, at(0)))
     for n in range(1, 21):
         rows.append(("followup.add", None, {"id": f"F{n}", "text": f"Follow-up {n}: a later improvement."}, at()))
     while len(rows) < 4000:
-        rows.append(("note", "P12", {"text": "Gates running; nothing to report yet."}, at(1)))
+        rows.append(("note", f"P{running[0]}", {"text": "Gates running; nothing to report yet."}, at(1)))
     return rows, clock[0] + datetime.timedelta(minutes=10)
 
 
@@ -491,13 +517,23 @@ synthetic = bd.fold(log_of(SYNTHETIC))
 synthetic_html = page.render(synthetic, SYNTHETIC_NOW)
 size = len(synthetic_html.encode())
 synthetic_states = [p.state for p in bd.derive(synthetic, SYNTHETIC_NOW).phases.values()]
-ok("synthetic board shaped like the live one: ~4,000 events, ~230 open tasks, 375 decisions, 25 phases",
-   (True, True, 375, 25, {"landed": 10, "running": 3, "blocked": 5, "waiting": 7}),
+ok("synthetic board shaped like the live one: ~4,000 events, ~230 open tasks, 375 decisions, its phases by state",
+   (True, True, 375, sum(c for _, c, _, _ in LIVE_SHAPE), {state: c for state, c, _, _ in LIVE_SHAPE}),
    (3900 <= len(SYNTHETIC) <= 4100, 220 <= sum(1 for x in synthetic.tasks.values() if x.state not in ("done", "dropped")) <= 240,
     len(synthetic.decisions), len(synthetic.phases), {s: synthetic_states.count(s) for s in set(synthetic_states)}))
+
+def state_bytes(html_text: str, state: str) -> int:
+    """The bytes of every phase body in `state` on a page."""
+    return sum(html_text.find("</details>", m.end()) - m.start()
+               for m in re.finditer(rf'<details class="phase {state}" id="[^"]+"', html_text))
+
+
+timeline_bytes = len(re.search(r'<section aria-label="Timeline".*?</section>', synthetic_html, re.S).group(0))
+ok("the synthetic page weighs what the live one did where it is heaviest (blocked phases ≥ 9 KB, timeline ≥ 14 KB)",
+   (True, True), (state_bytes(synthetic_html, "blocked") >= 9000, timeline_bytes >= 14000))
 ok(f"synthetic page {size // 1024} KB is at most 100 KB (headroom under the {PAGE_BUDGET // 1024} KB budget)", True,
    size <= 100 * 1024)
-check_page(synthetic_html, "synthetic page", synthetic.hash, ("p1", "p25", "decisions"))
+check_page(synthetic_html, "synthetic page", synthetic.hash, ("p1", "p29", "decisions"))
 decisions_html = synthetic_html[synthetic_html.find('id="decisions"'):synthetic_html.find('id="followups"')]
 ok("the page holds the latest 25 decisions, no more", 25, decisions_html.count("<li><time>"))
 has("... and counts the rest, with where to read them", "350 earlier decisions", decisions_html)
@@ -714,8 +750,8 @@ try:
     ok("post-bash: a render does not make the page's owner", None, bd.read_json(store / "publish.json", {}).get("owner"))
     before_failed = (store / "publish.json").read_text(encoding="utf-8")
     hook("post-artifact", {"session_id": "s2", "cwd": R, "tool_input": {"file_path": str(out_page), "url": "https://claude.ai/artifact/Fail1"},
-                           "tool_response": {"is_error": True, "error": "publish failed"}})
-    ok("post-artifact: a failed publish records nothing and owns nothing", before_failed,
+                           "tool_response": {"interrupted": True}})
+    ok("post-artifact: an interrupted publish records nothing and owns nothing", before_failed,
        (store / "publish.json").read_text(encoding="utf-8"))
     hook("post-artifact", {"session_id": "s2", "cwd": R, "tool_input": {"file_path": str(out_page)}},
          {**env, "STATUS_BOARD_BY": "lane"})
@@ -726,8 +762,8 @@ try:
     hook("post-artifact", {"session_id": "s3", "cwd": R, "tool_input": {"file_path": str(out_page)}})
     ok("post-artifact: a session attached as a lane owns nothing either", None, bd.read_json(store / "publish.json", {}).get("owner"))
     hook("post-bash", {"session_id": "s4", "cwd": "/", "tool_input": {"command": f"python3 board.py -C {R} status"},
-                       "tool_response": {"exit_code": 1, "stderr": "refused"}})
-    ok("post-bash: a failed board.py command attaches nothing", False, "s4" in bd.read_json(tmp / "state" / "sessions.json", {}))
+                       "tool_response": {"stdout": "", "stderr": "", "interrupted": True}})
+    ok("post-bash: an interrupted board.py command attaches nothing", False, "s4" in bd.read_json(tmp / "state" / "sessions.json", {}))
     hook("post-artifact", {"session_id": "s1", "cwd": R, "tool_input": {"file_path": str(out_page)}})
     ok("post-artifact: the publishing session owns the page", "s1", bd.read_json(store / "publish.json", {}).get("owner"))
     for variable in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"):
@@ -737,6 +773,11 @@ try:
     run(["-C", R, "attach"], clock, {**env, "CLAUDE_CODE_SESSION_ID": "new", "CLAUDE_SESSION_ID": "old"})
     ok("CLAUDE_CODE_SESSION_ID wins over CLAUDE_SESSION_ID", (True, False),
        tuple(k in bd.read_json(tmp / "state" / "sessions.json", {}) for k in ("new", "old")))
+    run(["-C", R, "render"], clock, {**env, "CLAUDE_CODE_SESSION_ID": "renderer"})
+    ok("a CLI render with a session id does not make the page's owner", "s1", bd.read_json(store / "publish.json", {}).get("owner"))
+    run(["-C", R, "published"], clock, {**env, "CLAUDE_CODE_SESSION_ID": "publisher"})
+    ok("board.py published makes its session the page's owner", "publisher", bd.read_json(store / "publish.json", {}).get("owner"))
+    run(["-C", R, "published"], clock, {**env, "CLAUDE_CODE_SESSION_ID": "s1"})
     clock.tick()
     run(["-C", R, "note", "P7", "after the publish"], clock, env)
     rc, line = hook("prompt", {"session_id": "s1", "cwd": R})
@@ -1028,6 +1069,30 @@ try:
         ok(f"import: a {label} the first pass did not make is no gap, but a note", ([], True),
            (imp.gaps, any("next import" in n for n in imp.notes)))
 
+    # The phase's own landing PR lands it when it merged, even with tasks (a release, the vendoring) closed
+    # after the merge on a release branch; the STATUS.md row's undated "landed" is no second landing.
+    status_p13 = tmp / "STATUS-p13.md"
+    status_p13.write_text("**Last updated:** 2026-12-01 17:00:00\n\n| Phase | Tasks done | State | Where it is |\n"
+                          "|---|---|---|---|\n| P13 core-cpp prerequisites | 23/23 | landed | PR #105 merged at `4c3da5a`; "
+                          "v0.24.0 released |\n", encoding="utf-8")
+    p13_rows = [("phase.add", "P13", {"name": "core-cpp prerequisites", "repo": "core-cpp"}, "2026-11-26 07:00:00"),
+                ("plan.import", "P13", {"path": "p13.md", "tasks": [[str(n), f"t{n}"] for n in range(23)]}, "2026-11-26 07:00:00")]
+    p13_rows += [("task.done", f"P13.{n}", {"start_too": True}, f"2026-11-27 {10 + n // 2:02d}:{n % 2 * 30:02d}:00") for n in range(20)]
+    p13_rows += [("task.done", f"P13.{n}", {"start_too": True}, f"2026-11-28 0{n - 19}:00:00") for n in range(20, 23)]
+    pr105 = {"number": 105, "title": "core-cpp prerequisites: fs, resolver, HTTP/1.1, TLS trust stores", "headRefName": "p13",
+             "createdAt": "2026-11-26T08:00:00Z", "mergedAt": "2026-11-27T22:33:00Z", "mergeCommit": {"oid": "4c3da5a0000"},
+             "state": "MERGED"}
+    imp = importer.Importer(bd.Context(tmp, tmp, NOW, None, False, None, "migrate", {}, print, print), log_of(p13_rows),
+                            types.SimpleNamespace(gh="contour-terminal/core-cpp", status=str(status_p13)),
+                            lambda argv: [pr105] if argv[:2] == ["pr", "list"] else
+                            {"body": "Lands Tasks 10, 11, 14, 15, 16, 18, 18a and 19.", "commits": []})
+    imp.import_status()
+    imp.import_gh()
+    imp.status_landings()
+    ok("P13: its own landing PR (core-cpp#105) lands it at its mergedAt, once, and no STATUS.md '≈ today' landing",
+       [("2026-11-27 23:33:00", "gh", "core-cpp#105")],
+       [(e["at"], e.get("prov"), e["data"].get("pr")) for e in imp.events if e["type"] == "phase.land"])
+
     # lanes.toml
     lanes = importer.parse_toml('[P13]\nrepo = "core-cpp"  # gh key\nbranch = "feature/x"\nledgers = ["a", "b"]\n[P5]\nlanding_pr = "isoline#32"\n')
     ok("lanes.toml subset", {"P13": {"repo": "core-cpp", "branch": "feature/x", "ledgers": ["a", "b"]}, "P5": {"landing_pr": "isoline#32"}}, lanes)
@@ -1133,6 +1198,19 @@ try:
             ("niced", f"nice -n 19 env -u X STATUS_BOARD={r1} python3 -I -X dev {board_py} status")):
         rhook("post-bash", {"session_id": session, "cwd": "/", "tool_input": {"command": command}})
         ok(f"post-bash attaches the documented and prefixed forms: {session}", str(r1), attached().get(session, {}).get("board_dir"))
+    rhook("post-bash", {"session_id": "exported", "cwd": "/", "tool_input": {
+        "command": f"{skill_b}\nexport STATUS_BOARD_BY=lane STATUS_BOARD={r1}; $B note P1 x"}})
+    ok("export A=… B=…; $B … carries both variables (the board, and the lane)", (str(r1), "lane"),
+       (attached().get("exported", {}).get("board_dir"), attached().get("exported", {}).get("by")))
+    for session, command in (
+            ("heredoc", f"{skill_b}\ncat > /tmp/n.txt <<'EOF'\nit's a heredoc\nEOF\n$B --board {r1} status"),
+            ("unclosed", f"{skill_b}\necho it's\n$B --board {r1} status"),
+            ("timeout", f"{skill_b}\ntimeout -k 5 600 $B --board {r1} status"),
+            ("if", f"{skill_b}\nif $B --board {r1} check; then echo ok; fi"),
+            ("do", f"{skill_b}\nfor n in 1 2; do $B --board {r1} note P1 $n; done")):
+        rhook("post-bash", {"session_id": session, "cwd": "/", "tool_input": {"command": command}})
+        ok(f"post-bash attaches through a statement that does not lex, and after timeout/if/do: {session}",
+           str(r1), attached().get(session, {}).get("board_dir"))
     for session, command in (("unset-b", f"$B --board {r1} status # board.py"),
                              ("module", f"python3 -m board.py --board {r1} status"),
                              ("comment", f"ls  # python3 {board_py} --board {r1} status")):
@@ -1143,12 +1221,14 @@ try:
     rhook("post-bash", {"session_id": "rev", "cwd": "/", "tool_input": {"command": f"{board_py} --board {r1} render"}})
     rclock.tick()
     run(["--board", str(r1), "note", "P1", "unpublished"], rclock, renv)
+    rhook("post-bash", {"session_id": "lane1", "cwd": "/", "tool_input": {
+        "command": f"STATUS_BOARD_BY=lane python3 {board_py} --board {r1} note P1 from a lane"}})
     owner_stop = rhook("stop", {"session_id": "ctl", "cwd": "/"})
     other_stop = rhook("stop", {"session_id": "rev", "cwd": "/"})
+    lane_stop = rhook("stop", {"session_id": "lane1", "cwd": "/"})
     ok("stop: the session that published the page is blocked while it is stale (a later render elsewhere owns nothing)", "block",
        json.loads(owner_stop).get("decision") if owner_stop else None)
-    ok("stop: any other attached session gets at most a systemMessage", (False, True),
-       ("decision" in json.loads(other_stop or "{}"), "systemMessage" in json.loads(other_stop or "{}")))
+    ok("stop: any other attached session, a lane's too, hears nothing", ("", ""), (other_stop, lane_stop))
     ok("prompt: only the owner is nagged", (True, ""),
        (bool(rhook("prompt", {"session_id": "ctl"})), rhook("prompt", {"session_id": "rev"})))
 

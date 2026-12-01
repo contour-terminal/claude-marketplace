@@ -161,6 +161,8 @@ class Importer:
         self.folded: dict[str, str] = {}  # roadmap row → the plan phase that holds it as a part (P20a → P20)
         self.side_rows: set[str] = set()  # side lanes a STATUS.md row has been matched to
         self.status_prs: dict[str, tuple[str, str]] = {}  # PR key → (phase, src) a STATUS.md row names
+        self.landing_prs: dict[str, str] = {}  # PR key → the phase a "landed" STATUS.md row says it landed
+        self.status_lands: dict[str, tuple[dict, str, datetime.datetime]] = {}  # undated landings GitHub may date
         self.prs_seen: set[str] = set()  # PRs GitHub reported, matched to a phase
         self.board = bd.fold(log, close=False)
         self.ledger_reads: dict[str, dict] = {}  # ledger → what this import read of it, for sync.json
@@ -781,12 +783,15 @@ class Importer:
             self.status_prs.setdefault(f"{repo}#{pr.group(1)}", (pid, src + ":pr"))
         merged = STATUS_MERGED.search(where)
         if state.startswith("landed"):
+            data = {"pr": f"{repo}#{pr.group(1)}" if pr else None}
+            if pr:
+                self.landing_prs[data["pr"]] = pid
             if merged:
-                self.emit("phase.land", pid, {"pr": f"{repo}#{pr.group(1)}" if pr else None}, src + ":land",
-                          at=bd.stamp(merged.group(1)))
+                self.emit("phase.land", pid, data, src + ":land", at=bd.stamp(merged.group(1)))
+            elif pr and self.args.gh:  # GitHub knows when it merged: the row's date is only the fallback
+                self.status_lands[pid] = (data, src + ":land", updated)
             else:
-                self.emit("phase.land", pid, {"pr": f"{repo}#{pr.group(1)}" if pr else None}, src + ":land",
-                          at=updated, prov="inferred")
+                self.emit("phase.land", pid, data, src + ":land", at=updated, prov="inferred")
         if state.startswith("blocked"):
             for n, letter in P_ID.findall(cells[2]):
                 target = self.resolve_phase(phase_id(n, letter))
@@ -866,6 +871,12 @@ class Importer:
             payload["commit"] = commit
         self.emit("pr.state", key, payload, f"gh:{key}:state:{state}", at=merged or bd.from_utc_iso(pr.get("createdAt")), prov="gh")
         for phase in phases:
+            if state == "merged" and merged and key in (phase.pr, self.landing_pr_key(phase)):
+                # the phase's own landing PR lands it when it merged, whatever later work (a release) followed
+                if not phase.pr:
+                    self.emit("phase.set", phase.id, {"pr": key}, f"gh:{key}:phase:{phase.id}")
+                self.emit("phase.land", phase.id, {"pr": key, "commit": commit}, f"gh:{key}:merged", at=merged, prov="gh")
+                continue
             if state != "merged" or not merged:
                 if not phase.pr and not PR_PARTIAL.search(title):
                     self.emit("phase.set", phase.id, {"pr": key}, f"gh:{key}:phase:{phase.id}")
@@ -884,6 +895,16 @@ class Importer:
                     ref = f"{phase.id}.{task_id}"
                     if self.board.tasks[ref].end is None:
                         self.emit("task.done", ref, {"start_too": True}, f"gh:{key}:task:{task_id}", at=merged, prov="gh")
+
+    def status_landings(self) -> None:
+        """The undated "landed" STATUS.md rows GitHub did not land: at the row's date, inferred."""
+        for pid, (data, src, updated) in self.status_lands.items():
+            if not self.board.phases[pid].landed:
+                self.emit("phase.land", pid, data, src, at=updated, prov="inferred")
+
+    def landing_pr_key(self, phase: bd.Phase) -> str | None:
+        """The PR a "landed" STATUS.md row says landed `phase`."""
+        return next((key for key, pid in self.landing_prs.items() if pid == phase.id), None)
 
     def pr_contents(self, slug: str, key: str, pr: dict, phase: bd.Phase,
                     merged: datetime.datetime) -> tuple[list[str] | None, str]:
@@ -1014,6 +1035,7 @@ class Importer:
             self.import_status()
         if self.args.gh:
             self.import_gh()
+        self.status_landings()
         for key, (pid, src) in self.status_prs.items():  # what GitHub was not asked about keeps the row's word
             if key not in self.prs_seen and not self.board.phases[pid].pr:
                 self.emit("phase.set", pid, {"pr": key}, src)
