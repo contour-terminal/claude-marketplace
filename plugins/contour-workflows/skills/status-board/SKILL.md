@@ -41,7 +41,7 @@ afterwards from memory, which are not timings at all.
 
 - This working tree, whose root holds its `STATUS.md`: !`git rev-parse --show-toplevel 2>/dev/null || echo "(not a git repository)"`
 - Its git dir (under `.git/worktrees/` for a linked worktree): !`git rev-parse --absolute-git-dir 2>/dev/null || echo "(not a git repository)"`
-- Its remembered page URL: !`python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/status_page.py" --url 2>/dev/null || echo "(not read here; run status_page.py --url before publishing)"`
+- Its remembered page URL: !`python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/legacy/status_page.py" --url 2>/dev/null || echo "(not read here; run status_page.py --url before publishing)"`
 
 ## Where things live
 
@@ -123,7 +123,7 @@ Then name each lane or phase in the time log, by the id its tasks start with, so
 the names the progress table uses — the time log's commands are under *The time log* below:
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/time_log.py" group 2 "Daemon replication"
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/legacy/time_log.py" group 2 "Daemon replication"
 ```
 
 ### Step 4 — Publish
@@ -319,7 +319,7 @@ the board's timings: an event missing from it is time the board cannot account f
 late carries the wrong time.
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/time_log.py" start 2.5 "Wire the mirror"
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/legacy/time_log.py" start 2.5 "Wire the mirror"
 ```
 
 | The event | The command |
@@ -382,7 +382,7 @@ Then publish. Every edit ends in a publish, or the page and the file have alread
 ### Step 1 — Render
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/status_page.py"
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/legacy/status_page.py"
 ```
 
 (`python` where that is the interpreter's name.) It finds this working tree's `STATUS.md` from
@@ -415,7 +415,7 @@ is missing. Installing it is the owner's call: say what is missing rather than i
 Read this worktree's URL — the context above shows it, and from anywhere in the worktree:
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/status_page.py" --url
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/legacy/status_page.py" --url
 ```
 
 **A URL is remembered.** If this session has neither published nor read that artifact yet, read it
@@ -427,7 +427,7 @@ that URL. The page is finished as rendered: publish the file as it is, not a rew
 a one-line description that names the worktree, and remember its URL at once:
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/status_page.py" --remember-url "<the artifact URL>"
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/status-board/legacy/status_page.py" --remember-url "<the artifact URL>"
 ```
 
 Give the owner the link, and say which worktree it follows. It is the only time they need it;

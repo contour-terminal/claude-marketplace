@@ -1,0 +1,8 @@
+{"expect":{"now":"2026-12-01 12:00:00","P12.state":"ready","B1.cleared":"2026-12-01 10:49:20","P12.3.state":"ready","P7.state":"landed"}}
+{"seq":1,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"phase.add","ref":"P7","data":{"name":"Code memory"}}
+{"seq":2,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"phase.add","ref":"P12","data":{"name":"Async"}}
+{"seq":3,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"plan.import","ref":"P12","data":{"tasks":[["1","a"],["2","b"],["3","fibers"]]}}
+{"seq":4,"at":"2026-12-01 08:10:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.done","ref":"P12.1","data":{"start_too":true}}
+{"seq":5,"at":"2026-12-01 08:20:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.done","ref":"P12.2","data":{"start_too":true}}
+{"seq":6,"at":"2026-12-01 08:30:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"block","ref":"P12","data":{"id":"B1","on":"P7","what":"Task 3 (fibers) needs P7's code memory"}}
+{"seq":7,"at":"2026-12-01 10:49:20","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"phase.land","ref":"P7","data":{"pr":"isoline#22"}}

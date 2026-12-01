@@ -1,0 +1,7 @@
+{"expect":{"now":"2026-12-01 12:00:00","P6.15.end":["2026-12-01 10:00:00","logged"],"P6.15.fix_rounds":2,"P6.16.end":["2026-12-01 11:00:00","ledger"]}}
+{"seq":1,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"phase.add","ref":"P6","data":{"name":"arm64"}}
+{"seq":2,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"plan.import","ref":"P6","data":{"tasks":[["15","a"],["16","b"]]}}
+{"seq":3,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.start","ref":"P6.15","data":{}}
+{"seq":4,"at":"2026-12-01 10:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.done","ref":"P6.15","data":{"fix_rounds":2}}
+{"seq":5,"at":"2026-12-01 10:05:00","logged":"2026-12-01 10:06:00","by":"sync:ledger","schema":2,"type":"task.done","ref":"P6.15","data":{"start_too":true},"src":"ledger:p6.md:aaaa","prov":"ledger"}
+{"seq":6,"at":"2026-12-01 11:00:00","logged":"2026-12-01 11:06:00","by":"sync:ledger","schema":2,"type":"task.done","ref":"P6.16","data":{"start_too":true},"src":"ledger:p6.md:bbbb","prov":"ledger"}

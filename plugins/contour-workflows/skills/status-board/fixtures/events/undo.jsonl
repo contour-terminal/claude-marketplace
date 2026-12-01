@@ -1,0 +1,6 @@
+{"expect":{"now":"2026-12-01 12:00:00","P7.6.state":"running","P7.6.start":["2026-12-01 09:00:00","logged"],"P7.5.state":"ready"}}
+{"seq":1,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"phase.add","ref":"P7","data":{"name":"Code memory"}}
+{"seq":2,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"plan.import","ref":"P7","data":{"tasks":[["5","a"],["6","b"]]}}
+{"seq":3,"at":"2026-12-01 08:30:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.start","ref":"P7.5","data":{}}
+{"seq":4,"at":"2026-12-01 08:31:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"undo","ref":"3","data":{"why":"logged against the wrong task"}}
+{"seq":5,"at":"2026-12-01 09:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.start","ref":"P7.6","data":{}}

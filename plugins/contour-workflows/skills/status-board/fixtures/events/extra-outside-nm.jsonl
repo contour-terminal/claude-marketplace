@@ -1,0 +1,6 @@
+{"expect":{"now":"2026-12-01 12:00:00","P5.state":"running","P5.agent":10800.0,"P5.rebase.extra":true,"P5.1.state":"done"}}
+{"seq":1,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"phase.add","ref":"P5","data":{"name":"Compiler"}}
+{"seq":2,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"plan.import","ref":"P5","data":{"tasks":[["1","a"]]}}
+{"seq":3,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.start","ref":"P5.1","data":{}}
+{"seq":4,"at":"2026-12-01 09:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.done","ref":"P5.1","data":{}}
+{"seq":5,"at":"2026-12-01 10:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.start","ref":"P5.rebase","data":{"extra":true,"title":"Rebase onto master"}}
