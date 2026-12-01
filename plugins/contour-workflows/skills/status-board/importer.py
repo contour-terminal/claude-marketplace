@@ -66,6 +66,10 @@ PR_PARTIAL = re.compile(r"\b(?:Tasks? (\d+[a-z]?(?:\s*[–-]\s*\d+|(?:,\s*|,? an
 LEDGER_MERGED = re.compile(r"^Unit\s+([\w-]+):\s*MERGED\b.*?\bPR #(\d+)\b", re.I)
 # A commit message on a plan line that says "commit": "**Step 5: Commit** `feat(api): …`".
 PLAN_COMMIT = re.compile(r"`([a-z]+(?:\([^)`]*\))?!?: [^`]+)`")
+# A plan's part that needs nothing unmerged: "**Can start on master now:** Tasks 0–14 (P21a)".
+MASTER_NOW = re.compile(r"\bmaster now\W*Tasks? (\d+)\s*[–-]\s*(\d+)")
+# A roadmap dependency clause that holds no task: a PR's timing, or "master now".
+NOT_A_NEED = re.compile(r"\bPR\b|\bmaster now\b")
 # How long after a PR's merge a ledger may still be catching up on the tasks the PR held.
 MERGE_SLACK = datetime.timedelta(hours=12)
 # Words that say nothing about which side lane a STATUS.md row is.
@@ -150,6 +154,7 @@ class Importer:
         self.splits: dict[str, list[str]] = {}  # roadmap id → its sub-phases (P14 → P14a, P14b)
         self.lanes: dict = {}
         self.unknown_tasks: dict[str, set] = {}
+        self.folded: dict[str, str] = {}  # roadmap row → the plan phase that holds it as a part (P20a → P20)
         self.side_rows: set[str] = set()  # side lanes a STATUS.md row has been matched to
         self.status_prs: dict[str, tuple[str, str]] = {}  # PR key → (phase, src) a STATUS.md row names
         self.prs_seen: set[str] = set()  # PRs GitHub reported, matched to a phase
@@ -191,6 +196,8 @@ class Importer:
         """A roadmap id as the board knows it: itself, or the last part of a split (P14 → P14b)."""
         if self.phase_exists(pid):
             return pid
+        if pid in self.folded:
+            return self.folded[pid]
         parts = self.splits.get(pid) or sorted(p for p in self.board.phases if re.fullmatch(rf"{pid}[a-z]", p))
         return parts[-1] if parts else None
 
@@ -284,9 +291,25 @@ class Importer:
             parts.sort()
             self.notes.append(f"{parent} is split into {', '.join(parts)}")
 
+        # One plan for several roadmap rows: P20's plan holds the rows P20a and P20b as its parts.
+        for pid in tasks_of:
+            parts = [r["id"] for r in rows if pid not in row_ids and re.fullmatch(rf"{pid}[a-z]", r["id"])
+                     and r["id"] not in tasks_of]
+            self.folded.update({part: pid for part in parts})
+            if parts:
+                self.notes.append(f"roadmap rows {', '.join(parts)} are parts of {pid}'s plan")
+
         order = 0
         for row in rows:
             order += 10
+            holder = self.folded.get(row["id"])
+            if holder:
+                if holder not in self.board.phases and not any(e["ref"] == holder for e in self.events
+                                                               if e["type"] == "phase.add"):  # at its first row
+                    self.emit("phase.add", holder, {"name": self.plan_title(tasks_of[holder][0]), "goal": row["goal"],
+                                                    "order": order, "plans": [str(tasks_of[holder][0])]},
+                              f"roadmap:{holder}")
+                continue
             ids = self.splits.get(row["id"], [row["id"]])
             for index, pid in enumerate(ids):
                 name = row["name"] if pid == row["id"] else self.plan_title(tasks_of[pid][0])
@@ -297,7 +320,7 @@ class Importer:
                     data["plans"] = [str(tasks_of[pid][0])]
                 self.emit("phase.add", pid, data, f"roadmap:{pid}")
         for pid, (path, _) in tasks_of.items():
-            if pid not in row_ids and not any(pid in parts for parts in self.splits.values()):
+            if pid not in row_ids and pid not in self.folded.values() and not any(pid in parts for parts in self.splits.values()):
                 order += 10
                 self.emit("phase.add", pid, {"name": self.plan_title(path), "plans": [str(path)], "order": order},
                           f"plan-phase:{pid}")
@@ -306,24 +329,33 @@ class Importer:
 
         dated = re.match(r"(\d{4}-\d\d-\d\d)", roadmaps[0].name) if roadmaps else None
         roadmap_at = date_only(dated.group(1))[0] if dated else None  # a roadmap need holds from the roadmap's day
+        wanted: dict[str, list[str]] = {}  # phase → its needs, in roadmap order (a folded plan has several rows)
         for row in rows:
             needs, free = self.parse_depends(row["depends"], row["id"])
-            ids = self.splits.get(row["id"], [row["id"]])
+            ids = [self.folded[row["id"]]] if row["id"] in self.folded else self.splits.get(row["id"], [row["id"]])
             for index, pid in enumerate(ids):
                 mine = needs if index == 0 else [ids[index - 1]]
-                mine = [n for n in mine if n != pid]
                 if self.board.phases.get(pid) is None:
                     continue
-                if bd.needs_cycle(self.board, pid, mine):
-                    self.gap(pid, f"needs {', '.join(mine)} would make a cycle; left out")
-                    continue
-                if mine:
-                    self.emit("phase.set", pid, {"needs": mine}, f"needs:{pid}:{sha1(','.join(mine))}")
-                    self.board.phases[pid].needs = mine
+                wanted.setdefault(pid, []).extend(n for n in mine if n != pid and n not in wanted[pid])
                 for text in (free if index == 0 else []):
                     self.emit("block", pid, {"id": self.next_blocker(), "on": f"ext:{text}", "what": text},
                               f"needs-ext:{pid}:{sha1(text)}", at=roadmap_at, prov="inferred")
                     self.gap(pid, f'depends on "{text}" — kept as ext: (map it to a pr: target?)')
+        for pid, mine in wanted.items():
+            if bd.needs_cycle(self.board, pid, mine):
+                self.gap(pid, f"needs {', '.join(mine)} would make a cycle; left out")
+            elif mine:
+                self.emit("phase.set", pid, {"needs": mine}, f"needs:{pid}:{sha1(','.join(mine))}")
+                self.board.phases[pid].needs = mine
+        # A plan part that "can start on master now" is free of the phase's needs: they hold the rest.
+        for pid, (path, tasks) in tasks_of.items():
+            free_part = MASTER_NOW.search(path.read_text(encoding="utf-8", errors="replace"))
+            if free_part and pid in self.board.phases:
+                held = [t for t, _ in tasks if t not in task_range([t for t, _ in tasks], free_part.group(1), free_part.group(2))]
+                self.emit("phase.set", pid, {"need_tasks": held}, f"need-tasks:{pid}:{sha1(','.join(held))}")
+                self.notes.append(f"{pid}: Tasks {free_part.group(1)}–{free_part.group(2)} start on master now; "
+                                  f"its needs hold {task_span(held) if held else 'no task'}")
         for pid, (path, tasks) in tasks_of.items():
             if pid in self.board.phases:
                 self.emit("plan.import", pid, {"path": str(path), "tasks": tasks, "removed": []},
@@ -340,6 +372,8 @@ class Importer:
 
     def parse_depends(self, text: str, own: str) -> tuple[list[str], list[str]]:
         clean = re.sub(r"\([^)]*\)", "", text.replace("**", ""))
+        # "master now; PR opens after P4–P8 merge": what the PR waits for, not the tasks
+        clean = ";".join(seg for seg in clean.split(";") if not NOT_A_NEED.search(seg))
         found: list[str] = []
         for a, z in P_RANGE.findall(clean):
             found += [f"P{n}" for n in range(int(a), int(z) + 1)]
@@ -488,7 +522,7 @@ class Importer:
                                    f"{line.task} — {path.parents[3].name}/…/progress.md:{line.number}")
             ref = f"{pid}.{entry.task}"
             if entry.verb == "start":
-                self.emit("task.start", ref, {}, key, at=at, prov=prov)
+                self.emit("task.start", ref, entry.task_data(), key, at=at, prov=prov)
             elif entry.verb == "report":
                 self.emit("task.start", ref, {}, key + ":start", at=at, prov="estimate")
                 self.emit("task.report", ref, {}, key, at=at, prov=prov)

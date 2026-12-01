@@ -13,7 +13,6 @@ Unit A: whole-branch review — NEEDS FIX WAVE: I1 no Store::function(Ref) (func
 Unit A: fix wave → 61a4c3d (Store::function(Ref), Store::memoryType, M1–M8; FULL gate green incl. wine + qemu max/a53; 8/8 mutations); Ref carries no store — documented, Unit B binds refs to their store
 Unit A: MERGED as PR #9 (merge commit b50de78), CI green on head 3410f1d.
 Unit B: branch feature/c-api from b50de78; Task 5 dispatched
-Ruling (amends R1): Unit B Tasks 5–9 (wasm.h vendoring, targets, header/ABI lint, errors, vectors, types) are engine-free and start now on feature/c-api from b50de78; Task 10 onward waits for P4, P6, P8 and P8-F1 per R1. Unit B stays one PR, merged after its last task. Cost if wrong: rebases of a C layer that touches no engine code.
 Task 5: complete (commits b50de78..b99ba72, review clean after 1 fix round)
 Task 6: dispatched (BASE b99ba72)
 Task 6: complete (commits b99ba72..a74b3aa, review clean; I1 folded into T7 item 1 rather than a separate round)

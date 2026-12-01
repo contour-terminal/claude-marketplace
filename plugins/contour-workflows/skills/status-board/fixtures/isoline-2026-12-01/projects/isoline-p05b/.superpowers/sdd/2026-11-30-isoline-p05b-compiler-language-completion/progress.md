@@ -2,7 +2,6 @@
 
 Spec: ~/projects/contour/docs/superpowers/specs/2026-11-25-cpp-wasm-runtime-design.md
 Preflight: plan design-reviewed and revised 2026-11-30 (19 findings addressed; nulls stored as their hierarchy bottom).
-Ruling: Task 1 (null normalization) runs on master now, ahead of P5–P7 — why: it touches only the runtime and the interpreters, and P20 depends on the same rule — cost: a rebase for P5–P7 later.
 Task 1: running (store every null as its hierarchy bottom)
 Task 1: implementer DONE 685fd96b (HeapBottomTable + bottomOf() in runtime/Value.hpp; interpreters, const exprs, table defaults, value codec, host entry points; asan 1242/1242, gcc-debug 1319/1319; mutation caught). Visible: a null funcref reads back as nofunc at the API (documented). Not covered: compiled engine and C API conversion (not on master); nofunc/noextern need GC decoding. Task review dispatched.
 Task 1 review: spec PASS, quality good with 1 Important (parity test sees only decoded values — can't catch a stored typed null; matters for P5's compiled engine) + 6 Minor. Ruling: decode CHECKS the invariant (a null tag must name a bottom) instead of silently repairing, plus raw-cell assertions in the parity test — why: D3's point is an exact RefWord; silent repair hides engine bugs — cost: none. Ruling: fold HeapBottomTable into validate::HeapTable as a bottom column (one table, no drift for P20). Minor 2 (normalize host-call arguments once in callHostFunction), 3, 6, 7 fixed now; 5 goes into the P20 handover note. Fix round 1 resumes the implementer.

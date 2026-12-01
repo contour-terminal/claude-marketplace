@@ -48,6 +48,7 @@ LINE_LIMIT = 4000
 ATTACH_HOURS = 24
 UNAVAILABLE_MINUTES = 60
 LONG_TASK_HOURS = 8
+ACTIVE_HOURS = 24
 DEFAULT_SILENCE_MINUTES = 90
 NEW_ARTIFACT = '(new artifact; icon "checklist")'
 
@@ -407,6 +408,7 @@ class Phase:
     pr: str | None = None
     eta: datetime.datetime | None = None
     ledgers: list = dataclasses.field(default_factory=list)
+    need_tasks: list | None = None  # the plan tasks its needs hold (a part's); None: every task
     created: datetime.datetime | None = None
     landed: Timed | None = None
     land_pr: str | None = None
@@ -540,7 +542,7 @@ TIMED_TYPES = frozenset({"task.start", "task.report", "task.done", "task.step", 
                          "followup.add"})
 
 PHASE_FIELDS = ("name", "goal", "plans", "repo", "branch", "worktree", "needs", "order", "group",
-                "pr", "ledgers")
+                "pr", "ledgers", "need_tasks")
 
 
 def _timed(event: dict, at: datetime.datetime) -> Timed:
@@ -988,11 +990,14 @@ def derive(b: Board, now: datetime.datetime) -> Board:
             unstarted.setdefault(task.phase, []).append(ref)
     live_on: dict[str, list[Blocker]] = {}
     for blocker in blockers:
-        carried = blocker.needs and blocker.cleared is None and blocker.holder in started
-        blocker.waived = carried and not unstarted.get(blocker.holder)
+        # a plan that splits its phase into parts names the tasks a need holds (P21b's, not P21a's)
+        part = b.phases[blocker.holder].need_tasks if blocker.needs and blocker.holder in b.phases else None
+        carried = blocker.needs and blocker.cleared is None and (blocker.holder in started or part is not None)
+        held = [r for r in unstarted.get(blocker.holder, []) if part is None or b.tasks[r].id in part]
+        blocker.waived = carried and not held
         if blocker.cleared is not None or blocker.waived:
             continue
-        for holder in unstarted[blocker.holder] if carried else [blocker.holder]:
+        for holder in held if carried else [blocker.holder]:
             live_on.setdefault(holder, []).append(blocker)
     b.live_on = live_on
 
@@ -1085,7 +1090,10 @@ def phase_state(b: Board, phase: Phase, phase_live: list[Blocker]) -> str:
         return "landed"
     if phase.dropped:
         return "dropped"
-    if any(t.state == "running" for t in tasks):
+    # evidence of activity wins over an inferred block: a step outside the plan (a rebase) runs its
+    # phase while the phase has had an event in the last ACTIVE_HOURS; a stale one says nothing
+    recent = phase.last_at is not None and b.now is not None and b.now - phase.last_at <= datetime.timedelta(hours=ACTIVE_HOURS)
+    if any(t.state == "running" and (recent or not t.extra) for t in tasks):
         return "running"
     # extras (plan writing, pre-flight, rebases) make a phase run, never "started" (it may not be)
     started = any(t.start is not None or t.end is not None for t in tasks if not t.extra)
@@ -1188,6 +1196,8 @@ def parse_ledger_line(number: int, raw: str) -> LedgerLine:
 TASK_PART = re.compile(r"^(\d+)([a-z])$")
 # Ledger lines that put a phase into its last plan task (final review, finish): one row per spelling.
 FINAL_LINE = re.compile(r"^(?:Whole-branch final review|Final (?:whole-branch )?review|Finish agent)\b", re.I)
+# A step outside the plan, in progress or over: "Rebase onto master: running (own step, before Task 7)".
+STEP_LINE = re.compile(r"^([A-Z][\w' -]{2,60}?):\s*(running|dispatched|started|complete|completed|done)\b")
 
 
 def plan_task_of(planned: set | list, task_id: str) -> str | None:
@@ -1206,12 +1216,16 @@ class LedgerEntry:
     verb: str | None = None
     unknown: bool = False  # it names a task the plan does not have
     final: bool = False    # a final review or finish line: the plan's last task runs
+    title: str = ""        # a step outside the plan (an extra task): its name
+
+    def task_data(self) -> dict:
+        return {"extra": True, "title": self.title} if self.title else {}
 
     def src(self, plan_key: str) -> str:
         return f"ledger:{plan_key}:{line_key(self.line.text)}" + (":final" if self.final else "")
 
     def done_data(self) -> dict:
-        data: dict = {"start_too": True}
+        data: dict = {"start_too": True, **self.task_data()}
         rounds = fix_rounds_in(self.line.rest)
         if rounds is not None:
             data["fix_rounds"] = rounds
@@ -1242,6 +1256,10 @@ def read_ledger(order: list[str], lines: list[tuple[int, str]]) -> list[LedgerEn
                 entry.task, entry.verb = task, line.verb
         elif order and not line.task and FINAL_LINE.match(line.body.strip()):
             entry.task, entry.verb, entry.final = order[-1], "start", True
+        elif not line.task and (step := STEP_LINE.match(line.body.strip())):
+            entry.title = step.group(1).strip()
+            entry.task = "step-" + re.sub(r"[^a-z0-9]+", "-", entry.title.lower()).strip("-")
+            entry.verb = "start" if step.group(2).lower() in ("running", "dispatched", "started") else "done"
         entries.append(entry)
     return entries
 
@@ -1404,7 +1422,7 @@ def cmd_phase(ctx: Context, b: Board, args) -> list[dict]:
     return [envelope("phase.set", args.id, data, ctx.now, by=ctx.by)]
 
 
-PLAN_TASK = re.compile(r"^#{2,4}\s+Task\s+([\w-]+)\s*[:.—–-]\s*(.+?)\s*#*\s*$")
+PLAN_TASK = re.compile(r"^#{2,4}\s+Task\s+([\w-]+)\s*(?:\([^)]*\)\s*)?[:.—–-]\s*(.+?)\s*#*\s*$")  # "Task 23b (contingency):"
 TRAILING_ASIDE = re.compile(r"\s*\((?:owner|ruling)[^)]*\)\s*$", re.I)
 
 
@@ -1769,7 +1787,7 @@ def ledger_events(b: Board, phase: Phase, path: Path, lines: list[tuple[int, str
         at, prov = (line.at, line.prov) if line.at else (mtime, "inferred")
         task = b.tasks.get(ref)
         if entry.verb == "start" and (task is None or task.start is None):
-            events.append(envelope("task.start", ref, {}, now, at=at, by=by, prov=prov, src=src))
+            events.append(envelope("task.start", ref, entry.task_data(), now, at=at, by=by, prov=prov, src=src))
         elif entry.verb == "report" and (task is None or task.report is None):
             if task is None or task.start is None:
                 events.append(envelope("task.start", ref, {}, now, at=at, by=by, prov="estimate",

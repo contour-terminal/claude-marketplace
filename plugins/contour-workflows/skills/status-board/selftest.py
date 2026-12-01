@@ -131,6 +131,16 @@ PHASE_STATES = [
       ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
       ("task.start", "P1.2", {}, "2026-12-01 10:00:00"), ("task.done", "P1.2", {}, "2026-12-01 11:00:00"),
       ("task.start", "P1.3", {}, "2026-12-01 11:00:00"), ("task.done", "P1.3", {}, "2026-12-01 12:00:00")], "P1", "ready"),
+    ("a need held by a part's tasks (need_tasks) leaves the rest free: ready, not waiting",
+     [("phase.set", "P1", {"needs": ["P2"], "need_tasks": ["3"]}, "2026-12-01 08:00:00")], "P1", "ready"),
+    ("a step outside the plan in progress, with an event in the last 24 h, runs its phase over a need",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-12-01 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
+      ("task.start", "P1.step-rebase", {"extra": True, "title": "Rebase"}, "2026-12-01 11:00:00")], "P1", "running"),
+    ("... a stale one (no event for 24 h) does not",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-11-28 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-11-28 09:00:00"), ("task.done", "P1.1", {}, "2026-11-28 10:00:00"),
+      ("task.start", "P1.step-rebase", {"extra": True, "title": "Rebase"}, "2026-11-28 11:00:00")], "P1", "blocked"),
     ("running wins over a live blocker on another task",
      [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
       ("block", "P1.2", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00")], "P1", "running"),
@@ -697,6 +707,18 @@ try:
        (b.phases["P6"].state, b.tasks["P6.15"].state, bd.counts(b, b.phases["P6"])))
     ok("P7.6's report line (DONE <sha>, a git commit) never ends the task", ("running", None),
        (b.tasks["P7.6"].state, b.tasks["P7.6"].end))
+    # a roadmap need holds only the part of a plan it applies to; activity wins over an inferred block
+    p21_held = [r for r in b.phases["P21"].tasks if b.tasks[r].in_plan and b.tasks[r].state == "blocked"]
+    ok("P21 runs its rebase step; Tasks 7-14 (P21a, master now) are free, 15-21 (P21b) wait on P4-P8, P12",
+       ("running", "ready", [f"P21.{n}" for n in range(15, 22)], ["P5", "P6", "P7", "P8", "P12"]),
+       (b.phases["P21"].state, b.tasks["P21.7"].state, p21_held, [bl.target for bl in b.live_on.get("P21.15", [])]))  # P4 has landed
+    ok("... the rebase is the step it is doing", "running", b.tasks["P21.step-rebase-onto-master"].state)
+    p20_held = [r for r in b.phases["P20"].tasks if b.tasks[r].in_plan and b.tasks[r].state == "blocked"]
+    ok("P20's plan holds the roadmap rows P20a and P20b: one phase, Tasks 20-27 (23b too) wait, Task 7 is next",
+       (False, False, "ready", "ready", ["P20.20", "P20.21", "P20.22", "P20.23", "P20.23b", "P20.24", "P20.25", "P20.26", "P20.27"]),
+       ("P20a" in b.phases, "P20b" in b.phases, b.phases["P20"].state, b.tasks["P20.7"].state, p20_held))
+    ok("... P20b's needs, not P20a's PR timing (P4-P8 for the PR only)", ["P5", "P6", "P7", "P8", "P5b", "P12"],
+       b.phases["P20"].needs)
     # letter-suffixed log and ledger tasks are parts of their plan task; P5's final review runs Task 20
     ok("P5.2 spans its parts 2a and 2b", ("done", t("2026-11-27 04:10:12"), t("2026-11-27 12:09:16")),
        (b.tasks["P5.2"].state, b.tasks["P5.2"].start.at, b.tasks["P5.2"].end.at))
