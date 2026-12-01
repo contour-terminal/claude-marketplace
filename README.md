@@ -84,14 +84,14 @@ a few small tickets deep — see the `/sprint-dev` and `/sprint-batch` rows belo
 | `/sprint-dev <n>` | What a developer runs: `/work-issue` plus the constraints that only exist in a parallel run — stay in lane, push early, scope every gate explicitly, report to the manager and never to the user. |
 | `/sprint-batch [n]` | The same developer role over several tickets at once: one lane's next `n` tickets onto one branch, one PR, one CI cycle, one merge. Each ticket keeps its own commits and closing trailer so a bad one can be excised rather than holding the rest. The count is a ceiling. |
 | `/sprint-performance` | How the sprint is trending rather than where it stands — throughput per day and per week, a burnup that shows scope changes instead of hiding them, cycle time split into queue/build/review with medians and p90, aging work in progress, integrity checks, and a forecast range rather than a date. Reconstructs the history the board does not store, from issue, commit and PR timestamps, and names what it could not determine. Renders as terminal tables and as a charted HTML report. Measures components, never people. |
-| `/status-board [init\|update\|publish]` | A local, never-committed `STATUS.md` kept current at every state change — stamped from `date` to the second, as is every dated entry, its body rewritten at each milestone rather than just its header — and republished after every edit as a phone-friendly page at one private artifact URL, so the owner has one link that is always current. The page is titled with what the work is about, with a short summary beside it. Every worktree, the main one included, keeps a board, a page and a link of its own, so sessions in parallel worktrees never write over each other's. Any table with an `N/M` column and a state column becomes a folded card per lane or phase — its state, count and a meter — which unfolds to the row's task list, from an optional `## Tasks` section that gives each a one-line description and every task its id, state, title and note. Every board says where the time went, from a time log stamped at the moment of each dispatch, report, completion and step: the page draws a timeline with every lane on one clock and each task's bar split into implement, review and fixes, and idle, while `STATUS.md` keeps the tables per lane or phase, per task and per step of a long task, with wall time beside summed step time and every idle stall named. For a run with no project board, or alongside one. |
+| `/status-board [init\|import\|status\|publish]` | One board per run in the repository's git common dir, shared by every worktree and never committed: an append-only event log written one short command at a time (`board.py done P7.6`), from which everything else is derived — tasks done of each phase, landed, running, blocked, ready, every time total, and the graph of what waits on what. Blockers name their target (a phase, a task, a PR, a CI run, the owner) and clear themselves when it is met. One phone-friendly page at one private artifact URL, re-rendered by every event; the plugin's hooks record each publish and block the end of a turn that leaves the page behind the data. A board started late is populated from the plans, ledgers, time log, old `STATUS.md` and GitHub the run already left, with every estimate marked and every gap listed. For a run with no project board, or alongside one. |
 
 | `/quiet-mode [on\|off\|status\|sweep]` | Keeps the machine quiet while work goes on — for a sleeping household, a game, a call. Nice does not quiet a fan, so it pins this user's heavy work (compilers, linkers, build tools, test runners, qemu and wine, analysis tools) onto a few CPUs at the lowest CPU and I/O priority, pauses fuzzers with `SIGSTOP`, and briefs every agent with one rule line. It touches nothing else: no browser, game or desktop, and no benchmark already pinned to its own core. A sweep at each check-in pins whatever escaped; `off` restores each process's own affinity and resumes what it paused, recognizing processes by PID and start time so a recycled PID is never touched. Linux. Works in any project. |
 
 `/sprint-status` answers "where are we"; `/sprint-performance` answers "are we speeding up or slowing
 down, and which stage is slow". The first is a snapshot, the second a derivative. `/status-board`
-keeps the answer to "where are we" in a local file and one private page, for a run that has no
-board — or for an owner who wants one link to check from a phone.
+keeps the answer to "where are we" in a local event store and one private page, for a run that has
+no board — or for an owner who wants one link to check from a phone.
 
 `/sprint-dev` and `/sprint-batch` are the same job at different granularity. Reach for the batch when
 CI waits and cross-lane rebases cost more than the tickets do: the compounding cost in a parallel run
@@ -154,7 +154,7 @@ before publishing.
 
 ## Hooks
 
-The plugin ships two hooks.
+The plugin ships three hooks.
 
 ### clang-format on edit (PostToolUse)
 
@@ -255,6 +255,21 @@ Both GitHub and GitLab are supported where it matters (`/create-pr`, `/draft-pr`
 `/address-review`, `/fix-ci`, `/work-issue`); the platform is detected by probing `gh` and
 `glab` rather than by pattern-matching the remote URL, so self-hosted GitLab works.
 
+### status-board staleness guard (UserPromptSubmit, Stop, PostToolUse)
+
+`skills/status-board/board.py check --hook …` keeps a status board's page as current as its
+data. Each runs in a few milliseconds and prints nothing unless the session has used a board in the
+last 24 hours:
+
+- **PostToolUse on Bash** attaches the session to the board its first `board.py` command used.
+- **PostToolUse on Artifact** records a publish of the board's page — the hash the page carries,
+  and the URL on a first publish — so no acknowledgement step exists to forget.
+- **UserPromptSubmit** adds one line of context when the page lags the data, a ledger moved, or a
+  running phase has had no event for 90 minutes.
+- **Stop** blocks the end of a turn that leaves events unpublished or a ledger unread, naming the
+  command to run; never twice in a row, and only a warning while the Artifact tool is marked
+  missing.
+
 ## Contributing
 
 ### Adding a skill
@@ -351,10 +366,12 @@ bash scripts/test-clang-format-hook.sh --mutants
 A new case for a new property gets a mutant row too; a suite that has only been seen passing has
 not been seen to test anything.
 
-A change to the status-board renderer or its time log runs their self-test, which renders the
-fixtures next to it and checks hand-computed values — the progress cards, their task lists and the timings alike — the
-page's theme contract, and where the page and the time log land in a throwaway repository and its
-linked worktree. CI runs it with the manifest checks; locally it needs `pip install markdown`:
+A change to the status board runs its self-test: the fold's derived states and metrics table by
+table, every CLI refusal in a throwaway repository and its linked worktree, eight concurrent
+writers, each hook mode against recorded stdin, `sync` against a fake `gh`, the import of a trimmed
+copy of a real run (twice: the second appends nothing), and the page rendered from it — balanced,
+self-contained, within its size budget, every anchor resolving. It also runs the 1.x suite in
+`legacy/`, which needs `pip install markdown`:
 
 ```
 python3 plugins/contour-workflows/skills/status-board/selftest.py

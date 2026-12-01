@@ -1,0 +1,7 @@
+{"expect":{"now":"2026-12-01 12:00:00","P4.1.end":["2026-12-01 09:00:00","logged"],"P4.2.end":["2026-12-01 11:00:00","logged"],"P4.3.end":["2026-12-01 11:00:00","inferred"],"P4.3.start":null,"P4.state":"landed"}}
+{"seq":1,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"phase.add","ref":"P4","data":{"name":"Fast interpreter"}}
+{"seq":2,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"plan.import","ref":"P4","data":{"tasks":[["1","a"],["2","b"],["3","c"]]}}
+{"seq":3,"at":"2026-12-01 08:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.start","ref":"P4.1","data":{}}
+{"seq":4,"at":"2026-12-01 09:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.done","ref":"P4.1","data":{}}
+{"seq":5,"at":"2026-12-01 09:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"task.start","ref":"P4.2","data":{}}
+{"seq":6,"at":"2026-12-01 11:00:00","logged":"2026-12-01 08:00:00","by":"controller","schema":2,"src":null,"type":"phase.land","ref":"P4","data":{"pr":"isoline#23"}}

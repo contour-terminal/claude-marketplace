@@ -1,0 +1,24 @@
+P5 Compiler core + x86-64 running 20/21 109 h 2 m ago Task 20 · implement #32
+P7 Code memory and platform running 16/20 61 h 2 m ago Task 6 · Task review · P7.19 waits on P5 merge
+P21 Threads (shared memory and atomics) running 7/22 28 h 48 m ago Rebase onto master · implement · P21 waits on P5 merge +4
+P6 arm64 backend blocked 14/17 17 h 2 m ago blocked on P5 merge +3
+P5b Compiler language completion blocked 1/29 2.0 h 2 m ago blocked on P5 merge +2
+P12 Component model async blocked 2/23 5.4 h 2 m ago blocked on P7 merge +4
+P17a the C API for core modules (`wasm.h` + `isoline.h`) blocked 9/24 17 h 1 h 10 m ago blocked on P5 merge +5
+P19 C++26 reflection, annotations and contracts, with a fallback ready 12/17 18 h 2 m ago ready · T12 unblocked by P11 merge · 10:49 #15
+P20 Garbage Collection (Wasm 3.0 GC) ready 7/29 33 h 1 h 10 m ago ready
+P5c Fused component adapters waiting no plan yet — — after P5
+P8 AOT cache and CLI (core) waiting no plan yet — — after P5 · P7
+P9 Contour integration waiting no plan yet — 6 d 17 h ago after migration session's out-of-process-everywhere work · P6 · P8 · P15a
+P15a Fuzzing for M-Contour waiting 0/6 46 m 4 d 16 h ago after P5 · P6 · P7 · P8
+P14 WASI 0.3 waiting no plan yet — 2 m ago after P12
+P16 Documentation site waiting no plan yet — — after P8 · P14
+P15b 1.0 hardening and release waiting no plan yet — — after P5b · P15a · P20 · P21
+P2 Full core language landed no plan — ✓ merged ≈ 17:07 #2
+P3 Runtime and embedding API landed no plan — ✓ merged ≈ 17:07 #4
+P18 C++ modules landed no plan — ✓ merged ≈ 17:07 #13
+P10 Text format landed no plan — ✓ merged ≈ 17:07 #5
+P13 core-cpp prerequisites landed no plan — ✓ merged ≈ 17:07 core-cpp#105
+P11 Component model (sync) landed no plan — ✓ merged 10:49 #22 ✓
+P4 Fast interpreter landed no plan — ✓ merged 11-29 21:00 #23 ✓
+P1 Foundation landed 11/11 — ✓ merged 11-26 03:50 #1 ✓

@@ -1,48 +1,51 @@
 #!/usr/bin/env python3
-"""status_page.py self-test: render the fixtures and assert what SKILL.md depends on.
+"""status-board self-test: the 2.0 store, fold, CLI, hooks, sync, page and import — and the 1.x
+renderer's own suite, which runs from legacy/ for as long as old boards are supported.
 
     python3 selftest.py
 
-Every expected value below was worked out by hand from fixtures/*.md, not captured from a run.
-A golden file captured from the code under test asserts only that it still does what it did.
+Expected values are worked out by hand from the fixtures (fixtures/events/*.jsonl, and the
+acceptance fixture fixtures/isoline-2026-12-01, trimmed from a real run), not captured from a run;
+the one exception is the collapsed-rows snapshot, which is reviewed when it changes
+(STATUS_BOARD_UPDATE_GOLDEN=1 rewrites it).
 
-The git cases build throwaway repositories in a temp directory under a config of their own, so
-nothing in the user's git configuration (hooks, signing, templates) reaches them. They are
-skipped, and say so, when git is not on PATH.
+Every case runs in a temp directory: throwaway git repositories under a config of their own, a
+fake `gh` on PATH, and a private hook state directory. Nothing touches a real board.
 """
 
 from __future__ import annotations
 
 import ast
-import codecs
 import contextlib
 import datetime
-import html
 import io
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
+import time
+import types
 from html.parser import HTMLParser
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
-SCRIPT = HERE / "status_page.py"
-TIME_SCRIPT = HERE / "time_log.py"
-sys.dont_write_bytecode = True  # importing the renderer must not leave a __pycache__ in the plugin
+ACCEPTANCE = FIXTURES / "isoline-2026-12-01"
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
-import status_page as sp  # noqa: E402  (rendering exits with the pip hint when markdown is missing)
-import time_log as tl  # noqa: E402
+os.environ["TZ"] = "Europe/Berlin"  # the recorded gh times are UTC; the fixture's clock is Berlin's
+if hasattr(time, "tzset"):
+    time.tzset()
 
-NOW = datetime.datetime(2026, 3, 21, 18, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=1)))
-FONT_HOSTS = ("https://fonts.googleapis.com", "https://fonts.gstatic.com")
-VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
-        "track", "wbr"}
+import board as bd  # noqa: E402
+import page  # noqa: E402
+import importer  # noqa: E402
+
+NOW = datetime.datetime(2026, 12, 1, 17, 10, 0)
+PAGE_BUDGET = 150 * 1024
 
 passed = failed = 0
 skipped: list[str] = []
@@ -54,1082 +57,1416 @@ def ok(what: str, expected, actual) -> None:
         passed += 1
     else:
         failed += 1
-        print(f"FAIL  {what}\n        expected: {expected!r}\n        actual:   {actual!r}",
-              file=sys.stderr)
+        print(f"FAIL  {what}\n        expected: {expected!r}\n        actual:   {actual!r}", file=sys.stderr)
 
 
-def has(what: str, needle: str, haystack: str, present: bool = True) -> None:
-    global passed, failed
-    if (needle in haystack) == present:
-        passed += 1
-    else:
-        failed += 1
-        print(f"FAIL  {what}\n        {'missing' if present else 'unexpected'}: {needle!r}",
-              file=sys.stderr)
+def has(what: str, needle: str, haystack: str) -> None:
+    ok(what, True, needle in haystack)
+    if needle not in haystack:
+        print(f"        missing {needle!r} in:\n{haystack[:1500]}", file=sys.stderr)
 
 
-class Page(HTMLParser):
-    """Parses a rendered page strictly: every element closed, in order."""
+def t(text: str) -> datetime.datetime:
+    return datetime.datetime.strptime(text, bd.STAMP_FORMAT)
 
-    def __init__(self, text: str) -> None:
-        super().__init__(convert_charrefs=True)
-        self.stack: list[str] = []
-        self.errors: list[str] = []
-        self.classes: list[str] = []
-        self.urls: list[str] = []
-        self.feed(text)
-        self.close()
-        self.errors += [f"<{tag}> never closed" for tag in self.stack]
 
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if attrs.get("class"):
-            self.classes.append(attrs["class"])
-        self.urls += [attrs[a] for a in ("href", "src") if attrs.get(a)]
-        if tag not in VOID:
-            self.stack.append(tag)
+# =================================================================================================
+# The fold: table-driven, events in, state out (design §3.4, §3.5)
+# =================================================================================================
 
-    def handle_endtag(self, tag):
-        if tag in VOID:
-            return
-        if self.stack and self.stack[-1] == tag:
-            self.stack.pop()
-            return
-        self.errors.append(f"</{tag}> closes <{self.stack[-1] if self.stack else 'nothing'}>")
-        if tag in self.stack:
-            while self.stack.pop() != tag:
-                pass
 
-    def count(self, cls: str) -> int:
-        return self.classes.count(cls)
+def log_of(rows: list[tuple]) -> bd.Log:
+    """(type, ref, data, at[, prov]) rows → a log; seq in row order."""
+    events = []
+    for seq, row in enumerate(rows, 1):
+        kind, ref, data, at = row[:4]
+        event = {"seq": seq, "at": at, "logged": at, "by": "controller", "schema": 2, "type": kind,
+                 "ref": ref, "data": data, "src": None}
+        if len(row) > 4:
+            event["prov"] = row[4]
+        events.append(event)
+    return bd.Log(events, "h", [])
 
 
-def text_of(tag: str, page: str) -> str:
-    m = re.search(rf"<{tag}>(.*?)</{tag}>", page, re.S)
-    return html.unescape(re.sub(r"<[^>]+>", "", m.group(1))) if m else ""
+def board_of(rows: list[tuple], now: datetime.datetime = NOW) -> bd.Board:
+    return bd.derive(bd.fold(log_of(rows)), now)
 
 
-def render(name: str, **kwargs) -> sp.Board:
-    text = (FIXTURES / name).read_text(encoding="utf-8")
-    return sp.render(text, now=NOW, source_name="STATUS.md", **kwargs)
-
-
-def check_page(name: str, board: sp.Board) -> Page:
-    page = Page(board.page)
-    ok(f"{name}: the page parses with every element closed in order", [], page.errors)
-    ok(f"{name}: nothing is fetched but the fonts",
-       [], [u for u in page.urls if not u.startswith(FONT_HOSTS)])
-    ok(f"{name}: no warnings", [], board.warnings)
-    return page
-
-
-# ============================================================================================
-# The fixtures
-# ============================================================================================
-
-# example.md: 5/5 landed, 3/6 running, 2/4 running, 0/4 queued.
-b = render("example.md")
-p = check_page("example", b)
-ok("example: headline", "10 of 19 tasks done · 1 of 4 lanes landed", b.headline)
-ok("example: the h1 is the plan's goal, capitalised",
-   "Streaming input for the parser, with the cache and CLI to match", text_of("h1", b.page))
-has("example: the summary paragraph sits beside it",
-    '<p class="lede">Done means one pull request to <code>main</code> with all four lanes landed on '
-    'the integration branch <code>streaming</code>, CI green, and the migration guide written. '
-    'No release in this plan.</p>', b.page)
-ok("example: the summary leaves the body for the masthead", 1,
-   b.page.count("<code>main</code> with all four lanes"))
-has("example: the H1 is the eyebrow", '<p class="eyebrow">acme — status</p>', b.page)
-has("example: the headline sits with the bars, its dot on the first line of a wrap",
-    '<p class="headline">10 of 19 tasks done&nbsp;· 1 of 4 lanes landed</p>', b.page)
-has("example: the plan's section keeps a heading for what is left of it", "<h2>Plan</h2>", b.page)
-has("example: the summary is the page's description",
-    '<meta name="description" content="Done means one pull request to main with', b.page)
-has("example: a list right under a paragraph line is still a list, and reaches the decisions card",
-    '<li><span class="tn">03-10 11:42</span><span class="tt">the buffered reader', b.page)
-ok("example: the page's title is the goal",
-   "Streaming input for the parser, with the cache and CLI to match", text_of("title", b.page))
-ok("example: rungs done", 10, p.count("rung done"))
-ok("example: one current rung per running lane", 2, p.count("rung running"))
-ok("example: rungs to do", 7, p.count("rung todo"))
-ok("example: no blocked rung", 0, p.count("rung blocked"))
-ok("example: a badge per card", (1, 2, 1),
-   (p.count("badge done"), p.count("badge running"), p.count("badge queued")))
-ok("example: a card per row, each folded, with its other columns inside",
-   (4, 0, 4), (len(re.findall(r'<details class="phase (?!list)', b.page)), len(re.findall(r"<details[^>]*\sopen", b.page)),
-               b.page.count('<p class="meta"><b>Where it is:</b>')))
-has("example: a card's name: its id before the colon, then the rest, keeping its inline code",
-    '<span class="pname"><span class="pid">CLI</span> <code>watch</code> subcommand</span>', b.page)
-has("example: the meter under it", '<span class="meter" aria-hidden="true" style="grid-template-columns: '
-    'repeat(4, minmax(0, 1fr));"><span class="rung done"></span><span class="rung done"></span>'
-    '<span class="rung running"></span><span class="rung todo"></span></span>', b.page)
-ok("example: no task list without task detail", 0, p.count("tasks"))
-has("example: the fold script, keyed by the page's title",
-    "var prefix = 'status-board:' + \"Streaming input for the parser, with the cache and CLI to match\" + ':';",
-    b.page)
-has("... every read of the storage guarded",
-    "try { saved = localStorage.getItem(key); } catch (e) { saved = null; }", b.page)
-has("... and every write", "try { localStorage.setItem(key, fold.open ? 'open' : 'closed'); } catch (e) {}",
-    b.page)
-has("... no cookies", "cookie", b.page, present=False)
-ok("... after the folds it restores, so they are set before the first paint", True,
-   b.page.rindex("data-fold><summary>") < b.page.index("var prefix") < b.page.index("<main>"))
-ok("every card is a fold the script restores, the decisions and follow-ups among them", 6,
-   b.page.count('data-fold><summary>'))
-has("example: the caption names running lanes by their short name",
-    "In progress: <strong>Cache, CLI</strong>", b.page)
-has("example: no Blocked caption without a blocked lane", "Blocked:", b.page, present=False)
-has("example: the stamp is in the masthead", "<b>Last updated</b>2026-03-14 16:05:41", b.page)
-has("example: generation time carries its offset", "Page generated 2026-03-21 18:00:00 (UTC+01:00)", b.page)
-has("example: the preamble is dropped", "Local-only tracker", b.page, present=False)
-has("example: the stamp line is not repeated in the body", "Last updated:", b.page, present=False)
-has("example: Now lead-in", '<strong class="lead now">Now</strong>', b.page)
-has("example: Next lead-in", '<strong class="lead next">Next</strong>', b.page)
-ok("example: the cards stand in for the progress table", 0, p.count("table-wrap"))
-ok("example: one table, so no group labels", 0, p.count("ladder-group"))
-has("example: the fragment is not a whole document", "<!doctype", b.page, present=False)
-
-# no-progress-table.md: an N/M column beside PASS/FAIL is test results, not progress.
-b = render("no-progress-table.md")
-p = check_page("no-progress-table", b)
-ok("no-progress-table: no rows", 0, len(b.rows))
-ok("no-progress-table: headline falls back to the plan",
-   "Triage the crash reports from the 2.3 release", b.headline)
-ok("no-progress-table: no progress headline under the title", 0, p.count("headline"))
-ok("no-progress-table: the absence is said", 1, p.count("note"))
-ok("no-progress-table: no ladder", 0, p.count("ladder-block"))
-ok("no-progress-table: no badges", 0, sum(c.startswith("badge") for c in p.classes))
-ok("no-progress-table: no fold script without a card to fold", False, "status-board:open" in b.page)
-has("no-progress-table: the table is still rendered", "<td>1204/1204</td>", b.page)
-
-# several-tables.md: two progress tables of Workstream / Steps done / Status, one code fence.
-b = render("several-tables.md")
-p = check_page("several-tables", b)
-ok("several-tables: rows from both tables, none from the fence", 5, len(b.rows))
-ok("several-tables: headline takes both nouns from the headers",
-   "7 of 15 steps done · 2 of 5 workstreams done", b.headline)
-ok("several-tables: rungs", (7, 1, 7), (p.count("rung done"), p.count("rung running"), p.count("rung todo")))
-ok("several-tables: badges (bold done, check mark, in progress, empty, not started)",
-   (2, 1, 2), (p.count("badge done"), p.count("badge running"), p.count("badge queued")))
-ok("several-tables: a card with nothing to unfold is not a fold",
-   4, b.page.count('<div class="phead">'))
-ok("several-tables: a group label per table",
-   ["Phase 1: configure", "Phase 2: test and package"],
-   re.findall(r'<p class="ladder-group">(.*?)</p>', b.page))
-has("several-tables: the fenced table stays code", "| 9/9 | done | inside a code fence |", b.page)
-has("several-tables: without a preamble the plan's section survives", "<h2>Plan</h2>", b.page)
-ok("several-tables: the goal is the title", "Move the build to presets", text_of("h1", b.page))
-
-# blocked.md: 4/4 merged, 2/5 blocked, 1/3 running, 0/1 on hold.
-b = render("blocked.md")
-p = check_page("blocked", b)
-ok("blocked: headline (merged counts as landed)", "7 of 13 tasks done · 1 of 4 lanes landed", b.headline)
-ok("blocked: rungs", (7, 1, 2, 3),
-   (p.count("rung done"), p.count("rung running"), p.count("rung blocked"), p.count("rung todo")))
-has("blocked: the caption names the blocked lanes",
-    "Blocked: <strong>Converter, Release notes</strong>", b.page)
-has("blocked: the legend gains a blocked swatch", '<span class="swatch blocked"></span>', b.page)
-has("blocked: the badge keeps the rest of the cell",
-    '<span class="badge blocked">blocked</span> <span class="premark">waiting on the schema decision</span>',
-    b.page)
-has("blocked: on hold is blocked", '<span class="badge blocked">on hold</span>', b.page)
-has("blocked: Blocked lead-in", '<strong class="lead blocked">Blocked</strong>', b.page)
-
-# tasks.md: example.md's lanes with a "## Tasks" section — a description and a task list each,
-# but the docs lane's, which has no description. 3/3 landed, 2/4 running, 1/3 blocked, 0/2 queued.
-b = render("tasks.md")
-p = check_page("tasks", b)
-ok("tasks: headline", "6 of 12 tasks done · 1 of 4 lanes landed", b.headline)
-ok("tasks: every row has its detail", [3, 4, 3, 2], [len(r.detail.tasks) for r in b.rows])
-ok("tasks: every card is folded", (5, []), (b.page.count('<details class="phase'),
-                                           re.findall(r"<details[^>]*\sopen", b.page)))
-ok("tasks: a description on every card that has one", 3, p.count("pdesc"))
-has("tasks: the description is the paragraph under the heading",
-    '<span class="pdesc">Keys every entry on a hash of its content, so a moved file still hits.</span>',
-    b.page)
-ok("tasks: a task row per task", 12, b.page.count('<li id="phase-'))
-has("tasks: a task row: its number, its title, its badge and its note",
-    '<li id="phase-cache-content-hash-keys-t3" class="running"><span class="tn"><span class="mark" '
-    'aria-hidden="true">●</span>3</span><span class="tt">'
-    'Eviction under memory pressure <span class="badge running">in review</span><span class="tnote">'
-    'review round 1 at <code>9eb3a7c</code></span></span></li>', b.page)
-ok("tasks: a mark per task by its state", ["✓"] * 6 + ["●", "●"] + ["○"] * 4,
-   sorted(re.findall(r'<span class="mark" aria-hidden="true">(.)</span>', b.page),
-          key=lambda m: "✓●○".index(m)))
-has("tasks: a short list folds nothing away", 'class="earlier"', b.page, present=False)
-has("tasks: a title keeps its inline code", "A <code>ByteSource</code> seam the reader takes", b.page)
-ok("tasks: task badges by state, the cards' own among them",
-   (6 + 1, 1 + 1, 1 + 1, 4 + 1),
-   (p.count("badge done"), p.count("badge running"), p.count("badge blocked"), p.count("badge queued")))
-has("tasks: a state word keeps its wording on the badge", '<span class="badge done">landed</span>', b.page)
-has("tasks: the section is off the page", "<h2>Tasks</h2>", b.page, present=False)
-has("tasks: ... and so is its text", "Drop the path-keyed index", b.page.split("<main>")[1], present=False)
-has("tasks: the rulings are a card", '<details class="phase list" id="decisions" data-fold>', b.page)
-
-# phases.md: four phases named "P<n>: <name>", with Needs and Bar columns and a list long enough
-# to fold its opening. 4/4 merged, 9/11 running, 1/3 blocked, 0/2 queued.
-b = render("phases.md")
-p = check_page("phases", b)
-ok("phases: headline", "14 of 20 tasks done · 1 of 4 phases landed", b.headline)
-has("phases: a card's head: its id, its name, its count, its badge, its goal and its meter",
-    '<details class="phase running" id="phase-p2-fast-interpreter" data-fold><summary><span class="pname">'
-    '<span class="pid">P2</span> Fast interpreter</span><span class="count">9/11</span><span class="pstate">'
-    '<span class="badge running">running</span></span><span class="pdesc">Lower validated code once at load '
-    'into a register form and run it by threaded dispatch.</span><span class="meter"', b.page)
-has("phases: Needs and Bar on one line", '<p class="meta"><b>Needs:</b> P1 · <b>Bar:</b> faster than', b.page)
-has("phases: P2's first seven of nine done tasks fold away", '<summary>7 earlier tasks done', b.page)
-ok("phases: one tinted row each for the running and the blocked task", (1, 1),
-   (p.count("running"), p.count("blocked")))
-ok("phases: every card folded", [], re.findall(r"<details class=\"phase[^>]*\sopen", b.page))
-
-# A long list folds away the done tasks it opens with, keeping the last two of them in view.
-long_board = ("# x\n\n**Last updated:** 2026-03-21 17:00:42\n\n## Current plan: y\n\nWhat y is.\n\n"
-              "| Lane | Tasks done | State | Needs | Bar |\n|---|---|---|---|---|\n"
-              "| A | 7/10 | running | B | 95% |\n\n## Tasks\n\n### A\n\n"
-              + "".join(f"- {n} done: T{n}\n" for n in range(1, 8))
-              + "- 8 running: T8\n- 9 queued: T9\n- 10 queued: T10\n")
-b = sp.render(long_board, now=NOW)
-check_page("a long task list", b)
-has("a long list: its opening done tasks but the last two fold behind a line that says so",
-    '<details class="earlier"><summary>5 earlier tasks done<span class="show">&nbsp;· show all</span>'
-    '<span class="hide">&nbsp;· hide</span></summary><ol class="tasks"><li id="phase-a-t1"', b.page)
-ok("... and the rest stay in view", ["6", "7", "8", "9", "10"],
-   re.findall(r'aria-hidden="true">.</span>(\d+)</span>', b.page.split("</details>", 1)[1].split("</details>")[0]))
-has("the row's other columns are one line on the card", '<p class="meta"><b>Needs:</b> B · <b>Bar:</b> 95%</p>',
-    b.page)
-
-# The same board without its "## Tasks" section is the same cards with no task list.
-plain_board = (FIXTURES / "tasks.md").read_text(encoding="utf-8")
-plain_board = plain_board[:plain_board.index("## Tasks")] + plain_board[plain_board.index("## Key rulings"):]
-b = sp.render(plain_board, now=NOW)
-p = check_page("tasks without detail", b)
-ok("without detail: the same cards, folded where there is something to unfold, with no task list or "
-   "description", (3, 1, 0, 0, 0), (len(re.findall(r'<details class="phase (?!list)', b.page)), b.page.count('<div class="phead">'), len(re.findall(r"<details[^>]*\sopen", b.page)),
-                  p.count("tasks"), p.count("pdesc")))
-
-
-# ============================================================================================
-# Edges, inline
-# ============================================================================================
-
-TABLE = "| Lane | Tasks done | State |\n|---|---|---|\n"
-# Appended to a board that tests something else, so a missing plan does not warn; at the end, so
-# the line numbers in the warnings it does test stay those of the text above it.
-PLANNED = "\n## Current plan: x\n\nWhat x is.\n"
-STAMPED = "# x\n\n**Last updated:** 2026-03-21 17:00:42\n\n"
-
-# Malformed detail is warned, line by line, and what can be read is still drawn.
-DETAIL = STAMPED + TABLE + "| Alpha: the first | 1/2 | running |\n| Beta | 0/1 | queued |\n" + PLANNED
-b = sp.render(DETAIL + "\n## Tasks\n\n- 1 done: before any heading\n\n### Alpha\n\nWhat alpha does.\n\n"
-              "More about alpha.\n\n- 1 done: First\n- 2 started: Second\n- done: no id\n- 3 queued:\n"
-              "- 1 running: First again\n\nAfter the list.\n\n#### Too deep\n\n### Gamma\n\n"
-              "- 1 queued: Nobody\n", now=NOW)
-# Lines 1-12 are the board; "## Tasks" is line 14.
-ok("malformed detail: a warning per mistake, by its line", [
-    "line 16: under '## Tasks' a '### <lane or phase>' heading comes first",
-    "line 22: 'Alpha' has a second paragraph; its description is one line",
-    "line 25: a task under 'Alpha' needs an id and a state word; write '- <id> <state>: <title>'",
-    "line 26: a task under 'Alpha' needs an id and a state word; write '- <id> <state>: <title>'",
-    "line 27: task 3 under 'Alpha' has no title; write '- <id> <state>: <title>'",
-    "line 28: task 1 is listed twice under 'Alpha'",
-    "line 30: text after the task list of 'Alpha'; its description goes above the list",
-    "line 32: under '## Tasks' a lane or phase is a '### <its name>' heading",
-    "line 34: '### Gamma' under '## Tasks' names no row of a progress table",
-], b.warnings)
-ok("... and the tasks it could read are drawn, matched by the short name", ["1", "1"],
-   [t.id for t in b.rows[0].detail.tasks])
-b = sp.render(STAMPED + TABLE + "| A | 0/1 | queued |\n| A | 0/1 | queued |\n" + PLANNED
-              + "\n## Tasks\n\n### A\n\n- 1 queued: x\n", now=NOW)
-ok("a heading two rows share is warned", ["line 16: '### A' under '## Tasks' names 2 rows of the "
-                                          "progress tables; name it in full"], b.warnings)
-b = sp.render(DETAIL + "\n## Tasks\n\n### Alpha\n\n- 1 done: One\n- 2 done: Two\n", now=NOW)
-ok("a task list that disagrees with its row's count is warned",
-   ["line 16: 'Alpha' lists 2 of 2 tasks done, but its row says 1/2"], b.warnings)
-b = sp.render(DETAIL + "\n## Tasks\n\n### Beta\n\n- 1 **queued** — Wait\n    continued\n"
-              "    - a note\n    - and another\n", now=NOW)
-ok("a state word in bold and an em dash after it read the same; nested lines carry on the task",
-   ([], "queued", "Wait continued", "a note · and another"),
-   (b.warnings, b.rows[1].detail.tasks[0].label, b.rows[1].detail.tasks[0].title,
-    b.rows[1].detail.tasks[0].note))
-b = sp.render(DETAIL + "\n## Tasks\n\n### Beta\n\n| Beta | 9/9 | done |\n|---|---|---|\n", now=NOW)
-ok("a table under '## Tasks' is not progress", 2, len(b.rows))
-
-b = sp.render("# x\n\n" + TABLE + "| A | 1/2 | running |\n" + PLANNED, now=NOW)
-ok("no stamp: warned", ["no **Last updated:** line; the page says so"], b.warnings)
-has("no stamp: the page says so", '<span class="missing">not stated in STATUS.md</span>', b.page)
-
-b = sp.render("# x\n\n**Last updated:** yesterday afternoon\n" + PLANNED, now=NOW)
-ok("a guessed stamp is warned", ["Last updated 'yesterday afternoon' is not YYYY-MM-DD HH:MM:SS"],
-   b.warnings)
-
-b = sp.render("# x\n\n**Last updated:** 2026-03-21 17:00\n" + PLANNED, now=NOW)
-ok("a stamp without seconds is warned", ["Last updated '2026-03-21 17:00' is not YYYY-MM-DD HH:MM:SS"],
-   b.warnings)
-
-b = sp.render("# x\n\n" + TABLE + "| A | 5/4 | running |\n" + PLANNED, now=NOW)
-has("more done than total is warned", "A: 5/4 counts more tasks done than there are", " ".join(b.warnings))
-ok("... and reported as written, not corrected", "5 of 4 tasks done · 0 of 1 lanes done", b.headline)
-
-b = sp.render("# x\n\n" + TABLE + "| A | 1/2 | running |\n| B | 0/2 | in flight |\n" + PLANNED,
-              now=NOW)
-has("an unknown state is warned", "B: state 'in flight' is not one this page knows",
-    " ".join(b.warnings))
-ok("... and the row still counts", "1 of 4 tasks done · 0 of 2 lanes done", b.headline)
-
-b = sp.render("# x\n\n" + TABLE + "| Soak tests | 30/50 | running |\n" + PLANNED, now=NOW)
-has("a long row is a bar, not fifty rungs", '<span class="bar-fill" style="width: 60%;">', b.page)
-ok("... with no rungs", 0, Page(b.page).count("rung todo"))
-
-b = sp.render("# x\n\n" + TABLE + "| Build & test | 0/13 | queued |\n" + PLANNED, now=NOW)
-has("lane names are escaped on the card", '<span class="pname">Build &amp; test</span>', b.page)
-ok("thirteen tasks are thirteen rungs", 13, Page(b.page).count("rung todo"))
-
-b = sp.render("# x\n\n" + TABLE + "| A | 1/1 | done |\n" + PLANNED, title="Custom board", now=NOW)
-ok("--title overrides the goal", "Custom board", text_of("title", b.page))
-ok("... but not the h1", "X", text_of("h1", b.page))
-
-# The title says what the work is about. Without a plan the page falls back to the progress
-# headline, and says so; a plan with a list or a labelled line where its summary belongs has none.
-b = sp.render(STAMPED + TABLE + "| A | 1/2 | running |\n",
-              now=NOW)
-ok("no plan: warned",
-   ["no '## Current plan: <goal>' heading; the page has no title saying what the work is about"],
-   b.warnings)
-ok("... the h1 is the progress headline", "1 of 2 tasks done · 0 of 1 lanes done",
-   text_of("h1", b.page).replace("\u00a0", " "))
-ok("... shown once", 0, Page(b.page).count("headline"))
-ok("... and the page's title is the H1", "x", text_of("title", b.page))
-NO_SUMMARY = ["no summary paragraph right under '## Current plan:'; the title stands alone with "
-              "nothing to say more about the work"]
-for after in ("**Decisions:**\n- 2026-03-20 10:00:00: one", "- a list", TABLE + "| A | 1/2 | running |",
-              "### Phase 1"):
-    b = sp.render(STAMPED + "## Current plan: y\n\n" + after + "\n", now=NOW)
-    ok(f"a plan opening with {after.splitlines()[0]!r} has no summary", NO_SUMMARY, b.warnings)
-    has("... and no lede", 'class="lede"', b.page, present=False)
-b = sp.render(STAMPED + "## Current plan: y\n\nWhat y is,\nover two lines.\n\n## Key rulings\n\n- one\n",
-              now=NOW)
-has("a summary over several lines is one lede", '<p class="lede">What y is, over two lines.</p>', b.page)
-has("a plan section with nothing but its summary leaves no empty heading", "<h2>Plan</h2>", b.page,
-    present=False)
-has("... and the rulings are a card", '<span class="tn">—</span><span class="tt">one</span>', b.page)
-b = sp.render(STAMPED + "## Current plan: `watch` mode\n\nWhat it is.\n", now=NOW)
-has("a goal keeps its inline code", "<h1><code>watch</code> mode</h1>", b.page)
-ok("... which the page's title drops", "watch mode", text_of("title", b.page))
-b = sp.render(STAMPED + "```\n## Current plan: fenced\n```\n" + PLANNED, now=NOW)
-ok("a plan heading in a code fence is not the plan", "X", text_of("h1", b.page))
-
-# Every time on the board carries its seconds. A time that stops at the minute is warned wherever
-# it is written, and so is a dated entry with no time. A full time, a date inside a sentence and a
-# code fence are not.
-b = sp.render(STAMPED + "- 2026-03-20: a decision\n- **2026-03-20** *(mine)*: another\n"
-              "- 2026-03-20 14:05: a third\n- 2026-03-20 14:05:09: a fourth\n"
-              "Landed on 2026-03-19, as planned.\n```\n2026-03-18 10:00\n```\n" + PLANNED, now=NOW)
-ok("a time without seconds, or a dated entry without a time, is warned",
-   ["line 5: a dated entry without its time; write YYYY-MM-DD HH:MM:SS",
-    "line 6: a dated entry without its time; write YYYY-MM-DD HH:MM:SS",
-    "line 7: '2026-03-20 14:05' has no seconds; write YYYY-MM-DD HH:MM:SS"], b.warnings)
-
-# Two N/M columns. The header decides which one counts, not the position: a Tests column ahead
-# of the task count would otherwise draw a lane a third done as finished.
-TWO = "| Lane | Tests | {} | State |\n|---|---|---|---|\n| A | 212/212 | 1/3 | running |\n"
-b = sp.render(STAMPED + TWO.format("Tasks done") + PLANNED, now=NOW)
-ok("two N/M columns: the one headed 'Tasks done' is counted", "1 of 3 tasks done · 0 of 1 lanes done",
-   b.headline)
-ok("... with no warning", [], b.warnings)
-b = sp.render(STAMPED + TWO.format("Progress") + PLANNED, now=NOW)
-ok("two N/M columns, neither headed like it: the first is counted",
-   "212 of 212 tasks done · 0 of 1 lanes done", b.headline)
-ok("... and the guess is warned",
-   ["a table has several N/M columns and none headed like 'Tasks done'; counting 'Tests'"], b.warnings)
-
-# Lines 6 and 8 nest at two and three spaces; line 10 nests at four.
-b = sp.render(STAMPED + "- parent\n  - child\n1. step\n   - detail\n- next\n    - nested right\n"
-              + PLANNED, now=NOW)
-ok("nesting at two or three spaces is warned, at four it is not",
-   ["line 6: a list item indented 2 spaces under the one above does not nest on the page; indent it four",
-    "line 8: a list item indented 3 spaces under the one above does not nest on the page; indent it four"],
-   b.warnings)
-
-b = sp.render(STAMPED + "Progress:\n" + TABLE + "| A | 1/2 | running |\n" + PLANNED, now=NOW)
-ok("a table right under a paragraph line is still a table", 1, len(b.rows))
-has("... and is drawn as a card", '<span class="count">1/2</span>', b.page)
-
-b = sp.render(STAMPED + "| Lane | Due | State |\n|---|---|---|\n| A | 2026/10/01 | running |\n"
-              + PLANNED, now=NOW)
-ok("a slash date is not a count", (0, []), (len(b.rows), b.warnings))
-
-b = sp.render(STAMPED + TABLE + "| A | 1/1 | [done](#pr-12) |\n" + PLANNED, now=NOW)
-has("a linked state word is still read as its state", '<span class="badge done">done</span>', b.page)
-
-b = render("example.md", standalone=True)
-p = check_page("standalone", b)
-ok("standalone: a whole document", True, b.page.startswith("<!doctype html>"))
-has("standalone: charset", '<meta charset="utf-8">', b.page)
-has("standalone: viewport, covering the safe areas",
-    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">', b.page)
-
-# Decisions and follow-ups: every entry reaches a folded card, the decisions newest first.
-b = render("example.md")
-page = b.page
-has("decisions: one folded card, its count and newest time in its summary",
-    '<details class="phase list" id="decisions" data-fold><summary><span class="pname">Decisions</span>'
-    '<span class="count">4</span><span class="pdesc">newest 03-12 09:15</span></summary>', page)
-ok("decisions: newest first, the plan's and the rulings' together, undated ones last",
-   ["03-12 09:15", "03-10 11:42", "—", "—"],
-   re.findall(r'<span class="tn">([^<]*)</span>', page.split('id="decisions"')[1].split("</details>")[0]))
-for entry in ("the buffered reader stays for one release", "the cache keys on content hashes",
-              "A file that changes while it is streamed", "<code>watch</code> reports each change once"):
-    has(f"decisions: every entry present: {entry[:30]}", entry, page.split('id="decisions"')[1])
-has("follow-ups: one folded card, its count open",
-    '<details class="phase list" id="follow-ups" data-fold><summary><span class="pname">Follow-ups</span>'
-    '<span class="count">1 open</span></summary>', page)
-has("follow-ups: its entry", "The benchmark suite still measures the buffered reader only.",
-    page.split('id="follow-ups"')[1])
-for gone in ("<h2>Key rulings</h2>", "<h2>Follow-ups</h2>", "<strong>Decisions:</strong>"):
-    has(f"the body no longer repeats {gone}", gone, page.split("<main>")[1], present=False)
-has("the plan keeps what is left of it", "<h2>Plan</h2>", page)
-
-ENTRIES = (STAMPED + "## Current plan: x\n\nWhat x is.\n\n**Decisions:**\n"
-           + "".join(f"- 2026-03-{d:02d} 10:00:00: decision {d}\n" for d in range(1, 11))
-           + "    - why the last one\n\n## Key rulings\n\n- an undated ruling\n\nA closing remark.\n\n"
-           "## Follow-ups\n\n" + "".join(f"- follow-up {n}\n" for n in range(1, 4)))
-b = sp.render(ENTRIES, now=NOW)
-check_page("long decisions", b)
-dec = b.page.split('id="decisions"')[1].split('id="follow-ups"')[0]
-ok("a long list: newest first, every one on the page",
-   [f"03-{d:02d} 10:00" for d in range(10, 0, -1)] + ["—"], re.findall(r'<span class="tn">([^<]*)</span>', dec))
-has("... the earliest folded behind a nested line, readable without a script",
-    '<details class="earlier"><summary>6 earlier<span class="show">&nbsp;· show all</span>', dec)
-ok("... five in view before it", 5, dec.split('class="earlier"')[0].count("<li>"))
-has("a sub-item is a muted note line", 'decision 10<span class="tnote">why the last one</span>', dec)
-has("text in a section beside its list stays in the body, under its heading",
-    "<h2>Key rulings</h2>\n<p>A closing remark.</p>", b.page)
-has("follow-ups: three open", '<span class="count">3 open</span>', b.page)
-ok("... in the order written", ["follow-up 1", "follow-up 2", "follow-up 3"],
-   re.findall(r"follow-up \d", b.page.split('id="follow-ups"')[1]))
-b = sp.render(STAMPED + PLANNED, now=NOW)
-ok("no decisions and no follow-ups: no such cards", 0, b.page.count('class="phase list"'))
-
-# ============================================================================================
-# The theme contract
-# ============================================================================================
-
-css = render("example.md").page
-
-
-def block(pattern: str) -> str:
-    m = re.search(pattern + r"\s*\{(.*?)\}", css, re.S)
-    return m.group(1) if m else ""
-
-
-light = set(re.findall(r"--([\w-]+):", block(r"(?m)^:root")))
-media = set(re.findall(r"--([\w-]+):", block(
-    r'@media \(prefers-color-scheme: dark\) \{\s*:root:not\(\[data-theme="light"\]\)')))
-forced = set(re.findall(r"--([\w-]+):", block(r':root\[data-theme="dark"\]')))
-colours = light - {"font-body", "font-mono"}
-ok("dark tokens under the media query, guarded by :not([data-theme=light])", colours, media)
-ok("dark tokens again under [data-theme=dark]", colours, forced)
-has("body has an explicit background", "background: var(--bg);", block(r"(?m)^body"))
-has("a 16px side gutter, widened to the safe areas",
-    "padding-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));",
-    block(r"(?m)^body"))
-has("... and above and below", "env(safe-area-inset-top, 0px)", block(r"(?m)^body"))
-has("the artifact is asked to cover the sides", '<meta name="claude:viewport-fit-sides" content="cover">', css)
-has("tables scroll in their own box", "overflow-x: auto;", block(r"\.table-wrap"))
-has("font stacks fall back to system fonts", "system-ui", block(r"(?m)^:root"))
-
-# Nothing scrolls the body sideways at 400px: inside the two 16px gutters 368px are left, so no
-# fixed width or minimum may ask for more, and every grid track that holds text can shrink.
-widths = [(m.group(0), float(m.group(2)) * (16 if m.group(3) == "rem" else 1))
-          for m in re.finditer(r"(?<![\w-])(min-width|width):\s*([\d.]+)(rem|px)", sp.LAYOUT)]
-ok("no fixed width wider than a 400px screen leaves", [], [w for w, px in widths if px > 368])
-has("a task row: a 6rem number column, a .75rem gap, a title column that shrinks",
-    "grid-template-columns: 6rem minmax(0, 1fr); gap: 0.75rem;", block(r"ol\.tasks li"))
-has("... and a number too long for its column wraps inside it rather than over the title",
-    "overflow-wrap: anywhere;", block(r"(?m)^\.tn"))
-has("a card's head shrinks with the screen", "grid-template-columns: minmax(0, 1fr) auto;",
-    block(r"\.phase > summary, \.phead"))
-
-# ============================================================================================
-# The time log and the Time spent section
-# ============================================================================================
-
-# Durations: minutes and seconds below an hour, hours and minutes from an hour up.
-ok("durations at the minute and hour boundaries",
-   ["0m 00s", "0m 59s", "1m 00s", "59m 59s", "1h 00m", "1h 00m", "1h 01m", "25h 00m", "-1m 30s", "—"],
-   [sp.duration(s) for s in (0, 59, 60, 3599, 3600, 3659, 3660, 90000, -90, None)])
-
-EMPTY = "## Time spent\n\n" + sp.NO_TIMES + "\n"
-ok("an empty log is a short line, not nothing", EMPTY, sp.time_section(sp.fold_times([]), NOW))
-ok("... and so is a log that is not there", ([], []), sp.read_time_log(FIXTURES / "no-such-log.jsonl"))
-
-# fixtures/time-log.jsonl at 13:00:00: phase 1 finished, 2.1 a gate whose steps overlap, a task
-# with no group, 3.1 running and reported. Every value below is worked out from the fixture.
-TIMES_NOW = datetime.datetime(2026, 3, 21, 13, 0, 0)
-records, problems = sp.read_time_log(FIXTURES / "time-log.jsonl")
-times = sp.fold_times(records)
-ok("the fixture log reads and folds cleanly", ([], []), (problems, times.problems))
-section = sp.time_section(times, TIMES_NOW)
-section_lines = section.split("\n")
-
-
-def row(start: str) -> str:
-    return next((line for line in section_lines if line.startswith(start)), "")
-
-
-has("running work counts to the render's time", "Work still running counts to 2026-03-21 13:00:00.",
-    section)
-ok("a finished phase: wall time from the first dispatch to the last done, implement and review "
-   "summed, the mean per finished task",
-   "| 1 · Foundation | 2 | 1h 10m | 1h 45m | 21m 00s | 1h 03m | — |", row("| 1 · "))
-ok("a running phase counts to now, and carries its stall",
-   "| 2 · Gate (running) | 0 | 2h 30m | 2h 30m | — | — | 30m 00s |", row("| 2 · "))
-ok("a task with no group, done without a report: all of it implementation",
-   "| Ungrouped | 1 | 10m 00s | 10m 00s | — | 10m 00s | — |", row("| Ungrouped "))
-ok("an unnamed group is named by its id",
-   "| 3 (running) | 0 | 20m 00s | 15m 00s | 5m 00s | — | — |", row("| 3 "))
-ok("the totals: wall time across everything, the mean over the three finished tasks",
-   "| **All** (running) | 3 | 3h 59m | 4h 40m | 26m 00s | 45m 30s | 30m 00s |", row("| **All**"))
-ok("an hour to the second is 1h 00m, a minute to the second 1m 00s; a pipe in a title is escaped",
-   "| 1.2 | Cache \\| content keys | 2026-03-21 09:10:00 | 1h 00m | 1m 00s | 1h 01m | — | 0 |",
-   row("| 1.2 "))
-ok("a running task without a report", "| 2.1 | Phase gate (running) | 2026-03-21 10:30:00 | 2h 30m | — "
-   "| 2h 30m | 30m 00s | — |", row("| 2.1 "))
-ok("a running task after its report: review counts to now",
-   "| 3.1 | Docs (running) | 2026-03-21 12:40:00 | 15m 00s | 5m 00s | 20m 00s | — | — |", row("| 3.1 "))
-ok("a step with its commits", "| build | Build and test | 2026-03-21 10:30:00 | 2026-03-21 10:40:00 "
-   "| 2026-03-21 11:20:00 | 2026-03-21 11:30:00 | 1h 00m | 3 | green |", row("| build "))
-ok("a running step counts to now", "| fixes | Review fixes (running) | 2026-03-21 12:15:00 "
-   "| 2026-03-21 12:30:00 | 2026-03-21 12:50:00 | — | 45m 00s | 2 |  |", row("| fixes "))
-# Build 10:30-11:30 and review 10:45-11:45 overlap by 45 minutes; nothing ran 11:45-12:15.
-ok("overlapping steps: wall time beside step time, the overlap and the gap named",
-   "3 steps, 5 commits · wall time 2h 30m · step time 2h 45m · 45m 00s of it in parallel · "
-   "30m 00s with no step running.", row("3 steps"))
-ok("the stall, named", "| Task 2.1 | 2026-03-21 11:45:00 | 2026-03-21 12:15:00 | 30m 00s "
-   "| review done; nobody dispatched the fixes |", row("| Task 2.1 "))
-ok("groups in the order the log met them",
-   ["### 1 · Foundation", "### 2 · Gate", "### Ungrouped", "### 3", "### Idle stalls"],
-   [line for line in section_lines if line.startswith("###")])
-finished = sp.fold_times([r for r in records if r.get("task") != "2.1" and r.get("where") != "2.1"
-                          and r.get("task") != "3.1"])
-has("with nothing running, no render time is stated, so the section does not change between renders",
-    "counts to", sp.time_section(finished, TIMES_NOW), present=False)
-
-# The section in the board: replaced in place, everything else kept to the byte.
-board_text = (FIXTURES / "example.md").read_text(encoding="utf-8")
-head, tail = board_text.split("## Key rulings", 1)
-tail = "## Key rulings" + tail
-ok("a board without the section gains it after the plan's section",
-   head + section + "\n" + tail, sp.with_time_section(board_text, section))
-stale = head + "## Time spent\n\nold timings\n\n| Lane | Tasks done | State |\n|---|---|---|\n| A | 1/2 | done |\n\n"
-ok("re-rendering replaces the section in place and touches nothing else",
-   head + section + "\n" + tail, sp.with_time_section(stale + tail, section))
-once = sp.with_time_section(board_text, section)
-ok("... and again changes nothing", once, sp.with_time_section(once, section))
-ok("a section at the end of the file is replaced to the end",
-   "# x\n\n## Current plan: y\n\nWhat y is.\n\n" + EMPTY,
-   sp.with_time_section("# x\n\n## Current plan: y\n\nWhat y is.\n\n## Time spent\n\nold\n", EMPTY))
-ok("a board with no trailing newline gains a blank line before it",
-   "# x\n\n## Current plan: y\n\nWhat y is.\n\n" + EMPTY,
-   sp.with_time_section("# x\n\n## Current plan: y\n\nWhat y is.", EMPTY))
-FENCED = "# x\n\n## Current plan: y\n\nWhat y is.\n\n```\n## Time spent\nkept\n```\n\n## Key rulings\n"
-ok("a heading in a code fence is not the section",
-   FENCED.replace("## Key rulings", EMPTY + "\n## Key rulings"), sp.with_time_section(FENCED, EMPTY))
-ok("without a plan the section goes at the end", "# x\n\n- one\n\n" + EMPTY,
-   sp.with_time_section("# x\n\n- one\n", EMPTY))
-
-# On disk: the byte-order mark and the line endings are the file's own, and stay so.
-scratch = Path(tempfile.mkdtemp(prefix="status-board-selftest-"))
-try:
-    crlf = scratch / "STATUS.md"
-    crlf.write_bytes(codecs.BOM_UTF8 + board_text.replace("\n", "\r\n").encode("utf-8"))
-    ok("refreshing returns the board as the renderer reads it",
-       head + section + "\n" + tail, sp.refresh_time_section(crlf, section))
-    ok("... and writes it with the file's BOM and CRLF line endings",
-       codecs.BOM_UTF8 + (head + section + "\n" + tail).replace("\n", "\r\n").encode("utf-8"),
-       crlf.read_bytes())
-
-    # The CLI, in-process with a pinned clock: each event is stamped when it is logged, and an
-    # event the log cannot take is refused with nothing written.
-    log = scratch / "times.jsonl"
-
-    def event(hms: tuple, *argv: str) -> tuple:
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = tl.main(["--log", str(log), *argv], clock=lambda: datetime.datetime(2026, 3, 21, *hms, 123456))
-        return code, out.getvalue().strip(), err.getvalue().strip()
-
-    def lines() -> list[str]:
-        return log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
-
-    ok("group: logged with the clock's time, to the second", (0, "2026-03-21 09:00:00 group 1: Foundation", ""),
-       event((9, 0, 0), "group", "1", "Foundation"))
-    ok("start: in the group its id names", (0, "2026-03-21 09:00:05 start 1.1 in group 1", ""),
-       event((9, 0, 5), "start", "1.1", "Parser"))
-    ok("... as the record says", {"logged": "2026-03-21 09:00:05", "event": "start", "task": "1.1",
-                                  "title": "Parser", "group": "1"}, json.loads(lines()[-1]))
-    ok("start --group overrides the id", (0, "2026-03-21 09:01:00 start lane-a.3 in group cache", ""),
-       event((9, 1, 0), "start", "lane-a.3", "Keys", "--group", "cache"))
-    ok("an id without a dot is in no group", (0, "2026-03-21 09:02:00 start hotfix", ""),
-       event((9, 2, 0), "start", "hotfix", "Release hotfix"))
-    before = lines()
-    refusals = [
-        ("a second start", ((9, 3, 0), "start", "1.1", "Again"), "task 1.1 already started at 2026-03-21 09:00:05"),
-        ("a report for a task never started", ((9, 3, 0), "report", "9.9"), "task 9.9 was never started"),
-        ("a report time without its seconds", ((9, 3, 0), "report", "1.1", "--at", "2026-03-21 09:02"),
-         "'2026-03-21 09:02' is not YYYY-MM-DD HH:MM:SS"),
-        ("a report before its dispatch", ((9, 3, 0), "report", "1.1", "--at", "2026-03-21 08:59:59"),
-         "2026-03-21 08:59:59 is not between task 1.1's start and now"),
-        ("a report after now", ((9, 3, 0), "report", "1.1", "--at", "2026-03-21 09:03:01"),
-         "2026-03-21 09:03:01 is not between task 1.1's start and now"),
-        ("negative fix rounds", ((9, 3, 0), "done", "1.1", "--fix-rounds", "-1"),
-         "--fix-rounds counts rounds; it cannot be negative"),
-        ("a done time without its seconds", ((9, 3, 0), "done", "1.1", "--at", "2026-03-21 09:02"),
-         "'2026-03-21 09:02' is not YYYY-MM-DD HH:MM:SS"),
-        ("a done before its dispatch", ((9, 3, 0), "done", "1.1", "--at", "2026-03-21 08:59:59"),
-         "2026-03-21 08:59:59 is not between task 1.1's start and now"),
-        ("a done after now", ((9, 3, 0), "done", "1.1", "--at", "2026-03-21 09:03:01"),
-         "2026-03-21 09:03:01 is not between task 1.1's start and now"),
-        ("a step of a task never started", ((9, 3, 0), "step", "9.9", "a", "x"), "task 9.9 was never started"),
-        ("the end of a step never started", ((9, 3, 0), "step-done", "1.1", "a"), "task 1.1 has no step a"),
-        ("a stall for nothing in the log", ((9, 3, 0), "idle", "7", "2026-03-21 09:00:00", "x"),
-         "no task or group 7 in the log"),
-        ("a stall that begins after now", ((9, 3, 0), "idle", "1", "2026-03-21 09:03:01", "x"),
-         "2026-03-21 09:03:01 is not between 1's start and now"),
-        ("a stall that begins before its task", ((9, 3, 0), "idle", "1.1", "2026-03-21 09:00:04", "x"),
-         "2026-03-21 09:00:04 is not between 1.1's start and now"),
-        ("a stall that begins before its group's first task", ((9, 3, 0), "idle", "1", "2020-01-01 00:00:00", "x"),
-         "2020-01-01 00:00:00 is not between 1's start and now"),
-    ]
-    for what, (hms, *argv), message in refusals:
-        ok(f"refused: {what}", (1, "", f"error: {message}"), event(hms, *argv))
-    ok("... with nothing written", before, lines())
-    ok("report --at takes the message's time", (0, "2026-03-21 09:45:35 report 1.1 at 2026-03-21 09:40:00", ""),
-       event((9, 45, 35), "report", "1.1", "--at", "2026-03-21 09:40:00"))
-    ok("a second report keeps the first, and writes nothing",
-       (0, "task 1.1: its first report is logged at 2026-03-21 09:40:00; kept", "", len(before) + 1),
-       event((9, 50, 0), "report", "1.1") + (len(lines()),))
-    event((10, 0, 0), "step", "1.1", "build", "Build")
-    ok("refused: a second start of a step",
-       (1, "", "error: step build of task 1.1 already started at 2026-03-21 10:00:00"),
-       event((10, 0, 1), "step", "1.1", "build", "Again"))
-    event((10, 30, 0), "step-done", "1.1", "build", "--note", "green")
-    event((10, 40, 0), "idle", "1", "2026-03-21 10:30:00", "waiting on the review")
-    event((10, 45, 0), "done", "1.1", "--fix-rounds", "1")
-    ok("done --at takes the completion's own time", (0, "2026-03-21 11:00:00 done hotfix at 2026-03-21 10:50:00", ""),
-       event((11, 0, 0), "done", "hotfix", "--at", "2026-03-21 10:50:00"))
-    ok("... and folds to that time, not the time it was logged", "2026-03-21 10:50:00",
-       sp.when(sp.fold_times(sp.read_time_log(log)[0]).tasks["hotfix"].done))
-    ok("the log only ever grows: every earlier line is still there, unchanged", before, lines()[:len(before)])
-    task = sp.fold_times(sp.read_time_log(log)[0]).tasks["1.1"]
-    ok("... and folds to what was logged",
-       ("2026-03-21 09:00:05", "2026-03-21 09:40:00", "2026-03-21 10:45:00", 1, "green"),
-       (sp.when(task.start), sp.when(task.report), sp.when(task.done), task.fix_rounds, task.steps["build"].note))
-
-    # A log is read as leniently as it can be, and what it skips is said, as a render warning.
-    log.write_text('{"logged": "2026-03-21 09:00:00", "event": "start", "task": "1", "title": "x"}\n'
-                   'not json\n\n{"logged": "yesterday", "event": "done", "task": "1"}\n'
-                   '{"logged": "2026-03-21 09:05:00", "event": "report", "task": "2"}\n', encoding="utf-8")
-    records, problems = sp.read_time_log(log)
-    ok("an unreadable line, or one without its stamp, is skipped and said",
-       ["time log line 2 is not a stamped record; skipped", "time log line 4 is not a stamped record; skipped"],
-       problems)
-    ok("a record that matches nothing before it is skipped and said",
-       ["time log: a 'report' record logged 2026-03-21 09:05:00 matches nothing logged before it; skipped"],
-       sp.fold_times(records).problems)
-    ok("the first report counts, however many a log holds", "2026-03-21 09:10:00", sp.when(sp.fold_times([
-        {"logged": "2026-03-21 09:00:00", "event": "start", "task": "1", "title": "x"},
-        {"logged": "2026-03-21 09:10:00", "event": "report", "task": "1"},
-        {"logged": "2026-03-21 09:20:00", "event": "report", "task": "1", "at": "2026-03-21 09:15:00"},
-    ]).tasks["1"].report))
-finally:
-    shutil.rmtree(scratch, ignore_errors=True)
-
-# Rendered, the section raises no warning and adds no progress: its tables are not progress tables
-# by their columns, and the renderer would not read them as progress even if a log made them look
-# like it — step ids of 1/2 and 2/2, titled with state words.
-b = sp.render(sp.with_time_section(board_text, section), now=NOW)
-p = check_page("example with timings", b)
-ok("example with timings: the progress is still the board's own", (4, "10 of 19 tasks done · 1 of 4 lanes landed"),
-   (len(b.rows), b.headline))
-has("example with timings: the section is off the page", "<h2>Time spent</h2>", b.page, present=False)
-ok("example with timings: no table on the page, progress or timings", 0, p.count("table-wrap"))
-span = sp.time_section_span(sp.with_time_section(board_text, section).split("\n"))
-timing_tables = [t for t in sp.find_tables(sp.with_time_section(board_text, section).split("\n"))
-                 if span[0] <= t.start < span[1]]
-ok("no table of the section has the columns of a progress table", [None] * 7,
-   [sp.progress_columns(t) for t in timing_tables])
-LOOKALIKE = [
-    {"logged": "2026-03-21 09:00:00", "event": "start", "task": "1.1", "title": "x", "group": "1"},
-    {"logged": "2026-03-21 09:00:00", "event": "step", "task": "1.1", "step": "1/2", "title": "done"},
-    {"logged": "2026-03-21 09:00:00", "event": "step", "task": "1.1", "step": "2/2", "title": "review"},
+BASE = [
+    ("board.init", None, {"title": "T", "name": "demo"}, "2026-12-01 08:00:00"),
+    ("phase.add", "P1", {"name": "One"}, "2026-12-01 08:00:00"),
+    ("phase.add", "P2", {"name": "Two"}, "2026-12-01 08:00:00"),
+    ("plan.import", "P1", {"path": "p1.md", "tasks": [["1", "a"], ["2", "b"], ["3", "c"]]}, "2026-12-01 08:00:00"),
+    ("plan.import", "P2", {"path": "p2.md", "tasks": [["1", "x"], ["2", "y"]]}, "2026-12-01 08:00:00"),
 ]
-lookalike = sp.with_time_section(board_text, sp.time_section(sp.fold_times(LOOKALIKE), TIMES_NOW))
-steps_table = [t for t in sp.find_tables(lookalike.split("\n")) if t.header[0] == "Step"]
-ok("a step table can look like progress", True, sp.progress_columns(steps_table[0]) is not None)
-b = sp.render(lookalike, now=NOW)
-ok("... and still draws no bars and raises no warning", (4, []), (len(b.rows), b.warnings))
 
-# ============================================================================================
-# The timeline figure
-# ============================================================================================
+PHASE_STATES = [
+    # (name, extra rows, phase, state)
+    ("queued: never started, no blocker", [], "P1", "queued"),
+    ("running: a task runs", [("task.start", "P1.1", {}, "2026-12-01 09:00:00")], "P1", "running"),
+    ("landed", [("phase.land", "P1", {"pr": "r#1"}, "2026-12-01 09:00:00")], "P1", "landed"),
+    ("dropped", [("phase.drop", "P1", {"why": "moved"}, "2026-12-01 09:00:00")], "P1", "dropped"),
+    ("waiting: never started, a need is live", [("phase.set", "P2", {"needs": ["P1"]}, "2026-12-01 08:00:00")], "P2", "waiting"),
+    ("ready: started, nothing running, no live blocker",
+     [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00")], "P1", "ready"),
+    ("blocked: started, nothing running, a live phase blocker",
+     [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
+      ("block", "P1", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00")], "P1", "blocked"),
+    ("blocked: every remaining task blocked",
+     [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
+      ("block", "P1.2", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00"),
+      ("block", "P1.3", {"id": "B2", "on": "ext:x", "what": "w"}, "2026-12-01 10:00:00")], "P1", "blocked"),
+    ("ready: one remaining task blocked, another free",
+     [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
+      ("block", "P1.2", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00")], "P1", "ready"),
+    ("ready: the need cleared by a landing (no command typed)",
+     [("phase.set", "P2", {"needs": ["P1"]}, "2026-12-01 08:00:00"), ("phase.land", "P1", {}, "2026-12-01 11:00:00")], "P2", "ready"),
+    ("a phase that started ahead of its need carries it to its unstarted tasks: blocked",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-12-01 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00")], "P1", "blocked"),
+    ("... while its begun work runs",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-12-01 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-12-01 09:00:00")], "P1", "running"),
+    ("a need is waived once every task of the phase has started",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-12-01 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
+      ("task.start", "P1.2", {}, "2026-12-01 10:00:00"), ("task.done", "P1.2", {}, "2026-12-01 11:00:00"),
+      ("task.start", "P1.3", {}, "2026-12-01 11:00:00"), ("task.done", "P1.3", {}, "2026-12-01 12:00:00")], "P1", "ready"),
+    ("a need held by a part's tasks (need_tasks) leaves the rest free: ready, not waiting",
+     [("phase.set", "P1", {"needs": ["P2"], "need_tasks": ["3"]}, "2026-12-01 08:00:00")], "P1", "ready"),
+    ("a step outside the plan in progress, with an event in the last 24 h, runs its phase over a need",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-12-01 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
+      ("task.start", "P1.step-rebase", {"extra": True, "title": "Rebase"}, "2026-12-01 11:00:00")], "P1", "running"),
+    ("... a stale one (no event for 24 h) does not",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-11-28 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-11-28 09:00:00"), ("task.done", "P1.1", {}, "2026-11-28 10:00:00"),
+      ("task.start", "P1.step-rebase", {"extra": True, "title": "Rebase"}, "2026-11-28 11:00:00")], "P1", "blocked"),
+    ("running wins over a live blocker on another task",
+     [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
+      ("block", "P1.2", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00")], "P1", "running"),
+    ("an extra (plan writing) does not make a phase started",
+     [("phase.set", "P2", {"needs": ["P1"]}, "2026-12-01 08:00:00"),
+      ("task.start", "P2.plan", {"extra": True, "title": "Write the plan"}, "2026-12-01 09:00:00"),
+      ("task.done", "P2.plan", {}, "2026-12-01 10:00:00")], "P2", "waiting"),
+]
 
+for name, rows, phase_id, state in PHASE_STATES:
+    ok(f"phase state — {name}", state, board_of(BASE + rows).phases[phase_id].state)
 
-def at(hms: str, day: int = 21) -> datetime.datetime:
-    return datetime.datetime(2026, 3, day, *(int(part) for part in hms.split(":")))
+TASK_STATES = [
+    ("done", [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00")], "P1.1", "done"),
+    ("dropped", [("task.drop", "P1.2", {"why": "moved"}, "2026-12-01 09:00:00")], "P1.2", "dropped"),
+    ("blocked by its own blocker, even while started",
+     [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("block", "P1.1", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00")],
+     "P1.1", "blocked"),
+    ("blocked by the phase's blocker while not started",
+     [("block", "P1", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00")], "P1.2", "blocked"),
+    ("running", [("task.start", "P1.2", {}, "2026-12-01 09:00:00")], "P1.2", "running"),
+    ("ready: the first free task of a started phase",
+     [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00")], "P1.2", "ready"),
+    ("queued: the rest", [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00")],
+     "P1.3", "queued"),
+    ("queued: every task of a phase not yet started", [], "P1.1", "queued"),
+    ("a satisfied task target clears", [("phase.set", "P2", {}, "2026-12-01 08:00:00"),
+                                        ("block", "P2.1", {"id": "B1", "on": "P1.1", "what": "w"}, "2026-12-01 08:00:00"),
+                                        ("task.done", "P1.1", {"start_too": True}, "2026-12-01 09:00:00")], "P2.1", "ready"),
+]
+for name, rows, ref, state in TASK_STATES:
+    ok(f"task state — {name}", state, board_of(BASE + rows).tasks[ref].state)
 
-
-def segments(task: sp.Task, stalls: list | None = None, now: datetime.datetime = TIMES_NOW) -> list:
-    return [(b.strftime("%H:%M:%S"), e.strftime("%H:%M:%S"), kind)
-            for b, e, kind in sp.timeline_segments(task, stalls or [], now)]
-
-
-def stepped(*steps: tuple, done: str = "12:00:00") -> sp.Task:
-    return sp.Task("t", "T", "", at("10:00:00"), done=at(done), steps={
-        sid: sp.Step(sid, title, at(begin), done=at(end)) for sid, title, begin, end in steps})
-
-
-ok("a task: implement to its report, review to done",
-   [("09:00:05", "09:45:35", "implement"), ("09:45:35", "10:05:35", "review")],
-   segments(times.tasks["1.1"], times.stalls))
-ok("done without a report: all of it implement", [("12:00:00", "12:10:00", "implement")],
-   segments(times.tasks["hotfix"], times.stalls))
-ok("running: review counts to now",
-   [("12:40:00", "12:55:00", "implement"), ("12:55:00", "13:00:00", "review")],
-   segments(times.tasks["3.1"], times.stalls))
-# Build 10:30-11:30, review 10:45-11:45, a stall 11:45-12:15, "Review fixes" 12:15 to now.
-ok("steps: review wins the overlap, a stall covers the gap, a running step counts to now",
-   [("10:30:00", "10:45:00", "implement"), ("10:45:00", "11:45:00", "review"),
-    ("11:45:00", "12:15:00", "idle"), ("12:15:00", "13:00:00", "review")],
-   segments(times.tasks["2.1"], times.stalls))
-ok("steps: time with no step running is a gap",
-   [("10:00:00", "11:00:00", "implement"), ("11:00:00", "11:30:00", "gap"), ("11:30:00", "12:00:00", "implement")],
-   segments(stepped(("build", "Build", "10:00:00", "11:00:00"), ("polish", "Polish", "11:30:00", "12:00:00"))))
-ok("steps: review by id, by title and in any case",
-   ["review", "review", "review", "implement"],
-   [segments(stepped((sid, title, "10:00:00", "12:00:00")))[0][2] for sid, title in
-    (("fix-1", "Tidy"), ("build", "Code review"), ("gate", "REVIEW"), ("build", "Build"))])
-ok("steps ignore the report", [("10:00:00", "12:00:00", "implement")],
-   segments(sp.Task("t", "T", "", at("10:00:00"), report=at("10:30:00"), done=at("12:00:00"), steps={
-       "b": sp.Step("b", "Build", at("10:00:00"), done=at("12:00:00"))})))
-PLAIN = sp.Task("t", "T", "", at("10:00:00"), done=at("11:00:00"))
-ok("a stall paints over a task",
-   [("10:00:00", "10:20:00", "implement"), ("10:20:00", "10:40:00", "idle"), ("10:40:00", "11:00:00", "implement")],
-   segments(PLAIN, [sp.Stall("t", at("10:20:00"), at("10:40:00"), "x")]))
-ok("a stall is clipped to its task", [("10:00:00", "11:00:00", "idle")],
-   segments(PLAIN, [sp.Stall("t", at("09:00:00"), at("13:00:00"), "x")]))
-ok("another task's stall is not this one's", [("10:00:00", "11:00:00", "implement")],
-   segments(PLAIN, [sp.Stall("other", at("10:20:00"), at("10:40:00"), "x")]))
-
-
-def tracks(*spans: tuple) -> list:
-    tasks = [sp.Task(tid, tid, "", at(begin), done=at(end) if end else None) for tid, begin, end in spans]
-    return [[t.id for t in track] for track in sp.timeline_tracks(tasks, TIMES_NOW)]
-
-
-ok("no overlap stays on one track", [["a", "b"]], tracks(("a", "09:00:00", "10:00:00"), ("b", "10:30:00", "11:00:00")))
-ok("touching is not overlapping", [["a", "b"]], tracks(("a", "09:00:00", "10:00:00"), ("b", "10:00:00", "11:00:00")))
-ok("an overlap opens a second track, and a later task returns to the first",
-   [["a", "c"], ["b"]],
-   tracks(("a", "09:00:00", "10:00:00"), ("b", "09:30:00", "10:30:00"), ("c", "10:15:00", "11:00:00")))
-ok("a running task holds its track to now", [["a"], ["b"]],
-   tracks(("a", "09:00:00", None), ("b", "12:00:00", "12:30:00")))
-ok("tasks are placed in order of start", [["b", "a"]], tracks(("a", "10:00:00", "11:00:00"), ("b", "09:00:00", "09:30:00")))
-
-fig = sp.timeline(times, TIMES_NOW)
-ok("the figure parses with every element closed", [], Page(fig).errors)
-ok("one bar per task", 5, len(re.findall(r'class="tl-task', fig)))
-ok("lanes in the log's order, with their wall times",
-   ["1 · Foundation 1h 10m", "2 · Gate 2h 30m", "Ungrouped 10m 00s", "3 20m 00s"],
-   [html.unescape(re.sub(r"<[^>]+>", "", m)) for m in re.findall(r'<p class="lane-name">(.*?)</p>', fig)])
-ok("hourly ticks, and the one at the right edge gives way to now", ["10:00", "11:00", "12:00", "now"],
-   re.findall(r'class="tl-tick[^"]*"[^>]*>([^<]*)<', fig))
-has("a single day's ticks carry no date", "<small>", fig, present=False)
-has("the readout names the stall", "review done; nobody dispatched the fixes", fig)
-has("the readout names a step's note", "two findings", fig)
-has("the readout totals each kind", "review &amp; fixes 1h 45m", fig)
-has("a running task is marked", 'class="tl-task running"', fig)
-has("the total says it is still counting", "3h 59m so far", fig)
-has("hatching for idle", 'class="tl-seg idle"', fig)
-
-NIGHT = sp.fold_times([
-    {"logged": "2026-03-21 23:00:00", "event": "start", "task": "1.1", "title": "x", "group": "1"},
-    {"logged": "2026-03-22 01:00:00", "event": "done", "task": "1.1"},
+# Target kinds and their phrases; pr/ci/owner/ext satisfaction.
+b = board_of(BASE + [
+    ("block", "P1.1", {"id": "B1", "on": "pr:isoline#32", "what": "w"}, "2026-12-01 09:00:00"),
+    ("block", "P1.2", {"id": "B2", "on": "ci:46590928809", "what": "w"}, "2026-12-01 09:00:00"),
+    ("block", "P1.3", {"id": "B3", "on": "owner:CII badge registration", "what": "w"}, "2026-12-01 09:00:00"),
+    ("block", "P2.1", {"id": "B4", "on": "ext:wasi-sdk 35", "what": "w"}, "2026-12-01 09:00:00"),
+    ("pr.state", "isoline#32", {"state": "merged", "merged_at": "2026-12-01 12:00:00"}, "2026-12-01 12:05:00", "gh"),
+    ("pr.state", "ci:46590928809", {"ci": "green"}, "2026-12-01 12:30:00", "gh"),
+    ("answer", "B3", {"text": "registered"}, "2026-12-01 13:00:00"),
 ])
-fig = sp.timeline(NIGHT, at("02:00:00", 22))
-has("past midnight the ticks carry the date", "<small>03-22</small>00:00", fig)
-has("nothing running: no so far", "so far", fig, present=False)
-has("nothing running: no now tick", ">now<", fig, present=False)
+ok("pr: target clears at the merge time", t("2026-12-01 12:00:00"), b.blockers["B1"].cleared)
+ok("ci: target clears when green", t("2026-12-01 12:30:00"), b.blockers["B2"].cleared)
+ok("owner: target clears by answer", (t("2026-12-01 13:00:00"), "answered"), (b.blockers["B3"].cleared, b.blockers["B3"].cleared_by))
+ok("an answer is recorded as an owner decision", ("owner", True), (b.decisions[-1].by, "registered" in b.decisions[-1].text))
+ok("ext: target stays live until unblocked", None, b.blockers["B4"].cleared)
+PHRASES = [("P7", ("P7 merge", "p7")), ("P8.F1", ("P8 · F1", "p8-tf1")), ("pr:contour#2431", ("PR contour#2431", None)),
+           ("ci:46590928809", ("CI run 4659…", None)), ('owner:CII badge', ("you: CII badge", None)),
+           ("ext:wasi-sdk 35 release", ("wasi-sdk 35 release", None))]
+for target, expected in PHRASES:
+    ok(f"blocker phrase for {target}", expected, bd.target_phrase(target))
+ok("several live blockers read as the first plus +N", "P2 merge +1",
+   bd.blocker_line(b, [bd.Blocker("x", "P1", "P2", "", NOW), bd.Blocker("y", "P1", "P3", "", NOW)])[0])
 
-UNUSUAL = [
-    {"logged": "2026-03-21 09:00:00", "event": "group", "group": "1", "name": "Parser"},
-    {"logged": "2026-03-21 09:00:00", "event": "group", "group": "9", "name": "Later"},
-    {"logged": "2026-03-21 09:00:00", "event": "start", "task": "1.1", "title": "<b>bold</b> & \"quoted\"", "group": "1"},
-    {"logged": "2026-03-21 10:00:00", "event": "done", "task": "1.1"},
-    {"logged": "2026-03-21 10:30:00", "event": "idle", "where": "1", "since": "2026-03-21 09:30:00", "what": "the lane stood <still>"},
-    {"logged": "2026-03-21 10:30:00", "event": "start", "task": "1.2", "title": "y", "group": "1"},
-    {"logged": "2026-03-21 11:00:00", "event": "done", "task": "1.2"},
+# Metrics (§3.5): two overlapping tasks, one blocked for an hour.
+b = board_of(BASE + [
+    ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 11:00:00"),
+    ("task.start", "P1.2", {}, "2026-12-01 10:00:00"), ("task.done", "P1.2", {}, "2026-12-01 12:00:00"),
+    ("task.start", "P1.3", {}, "2026-12-01 12:00:00"),
+    ("block", "P1.3", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 13:00:00"),
+    ("phase.land", "P2", {}, "2026-12-01 14:00:00"), ("task.done", "P1.3", {}, "2026-12-01 15:00:00"),
+], now=t("2026-12-01 16:00:00"))
+p1 = b.phases["P1"]
+ok("active = union of task intervals, blocked hour excluded (09–12, 12–13, 14–15)", 5 * 3600, p1.active)
+ok("agent-hours = summed task time, blocked excluded (2 + 2 + 2 h)", 6 * 3600, p1.agent)
+ok("a blocked task's blocked time is counted apart", 3600, b.tasks["P1.3"].blocked_seconds)
+ok("elapsed: first event to now", 7 * 3600, b.elapsed)
+ok("N/M over plan tasks", (3, 3), bd.counts(b, p1))
+
+b = board_of(BASE + [
+    ("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
+    ("task.start", "P1.x", {"extra": True, "title": "Rebase"}, "2026-12-01 09:30:00"),
+    ("task.step", "P1.1", {"step": "review", "title": "Review", "kind": "review"}, "2026-12-01 10:00:00"),
+    ("phase.land", "P1", {"pr": "r#1"}, "2026-12-01 11:00:00"),
+    ("phase.land", "P2", {}, "2026-12-01 12:00:00"),
+])
+ok("an extra task counts in time, not in N/M", (3, 3), bd.counts(b, b.phases["P1"]))
+ok("a landing closes running tasks at the land time (mistakes B4)", (t("2026-12-01 11:00:00"), "logged"),
+   (b.tasks["P1.1"].end.at, b.tasks["P1.1"].end.prov))
+ok("... and their open steps", t("2026-12-01 11:00:00"), b.tasks["P1.1"].steps["review"].end)
+ok("... and never-started plan tasks are done without a time", ("done", "inferred", None),
+   (b.tasks["P1.2"].state, b.tasks["P1.2"].end.prov, b.tasks["P1.2"].start))
+ok("elapsed ends at the last landing once every phase has landed", 3 * 3600, b.elapsed)
+
+# Precedence: a better source wins; an equal or worse one never downgrades.
+b = board_of(BASE + [
+    ("task.done", "P1.1", {"start_too": True}, "2026-12-01 12:00:00", "estimate"),
+    ("task.done", "P1.1", {"start_too": True}, "2026-12-01 11:00:00", "ledger"),
+    ("task.done", "P1.1", {"start_too": True}, "2026-12-01 10:00:00", "inferred"),
+    ("task.retime", "P1.2", {"field": "end", "at": "2026-12-01 09:00:00", "prov": "git"}, "2026-12-01 09:00:00"),
+])
+ok("ledger beats estimate; inferred never downgrades it", (t("2026-12-01 11:00:00"), "ledger"),
+   (b.tasks["P1.1"].end.at, b.tasks["P1.1"].end.prov))
+ok("a retime fills a missing time", "git", b.tasks["P1.2"].end.prov if b.tasks["P1.2"].end else None)
+
+# Undo, graph.
+rows = BASE + [("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("phase.set", "P2", {"needs": ["P1"]}, "2026-12-01 08:00:00")]
+log = log_of(rows + [("undo", "6", {"why": "wrong"}, "2026-12-01 09:05:00")])
+ok("an undone event is skipped by the fold", None, bd.derive(bd.fold(log), NOW).tasks["P1.1"].start)
+b = board_of(rows)
+ok("graph: P2 waits on P1", ["P1"], [bl.target for bl in b.phases["P2"].waits_on])
+ok("graph: P1 unblocks P2", ["P2"], b.phases["P1"].unblocks)
+
+# Fixture event logs, one per behaviour.
+for path in sorted((FIXTURES / "events").glob("*.jsonl")):
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("//")]
+    expect = events.pop(0)["expect"]
+    b = bd.derive(bd.fold(bd.Log(events, "h", [])), t(expect.pop("now")))
+    for key, value in expect.items():
+        ref, _, field = key.rpartition(".")
+        entity = b.tasks.get(ref) or b.phases.get(ref) or b.blockers.get(ref)
+        actual = getattr(entity, field, None) if entity else None
+        if isinstance(actual, datetime.datetime):
+            actual = bd.when(actual)
+        if isinstance(actual, bd.Timed):
+            actual = [bd.when(actual.at), actual.prov]
+        ok(f"{path.name}: {key}", value, actual)
+
+# Ledger lines: both shapes, and what each word means.
+LEDGER_LINES = [
+    ("Task 1: complete (commit ebdda0c1, review clean after 1 fix round)", ("1", "done", None, 1)),
+    ("2026-11-27 19:56: Task 1 DONE e8bcf6c6 (pushed)", ("1", "report", "2026-11-27 19:56:00", None)),
+    ("2026-11-29 16:03:38 Task 2: dispatched (BASE f647526)", ("2", "start", "2026-11-29 16:03:38", None)),
+    ("Task 18b: implementer DONE 4c6c2652", ("18b", "report", None, None)),
+    ("Task 1: review — spec PASS, quality PASS", ("1", None, None, None)),
+    ("Ruling: start P7 ahead of P5", (None, None, None, None)),
 ]
-folded = sp.fold_times(UNUSUAL)
-ok("the unusual log folds cleanly", [], folded.problems)
-fig = sp.timeline(folded, at("12:00:00"))
-ok("the unusual figure parses", [], Page(fig).errors)
-has("a group with no tasks is listed", "9 · Later", fig)
-has("... and reads not started", "not started", fig)
-has("log text is escaped", "&lt;b&gt;bold&lt;/b&gt;", fig)
-has("... and never raw", "<b>bold", fig, present=False)
-# The stall runs 09:30-10:30; 1.1 runs to 10:00, so 10:00-10:30 of a two-hour axis is drawn.
-has("a lane's stall is a band only where no task runs", 'class="tl-band" style="left: 50.000%; width: 25.000%;"', fig)
-has("... and its reason reaches the task it overlaps", "the lane stood &lt;still&gt;", fig)
-GAP = sp.Times(groups={"": ""}, tasks={"t": stepped(("build", "Build", "10:00:00", "11:00:00"), ("polish", "Polish", "11:30:00", "12:00:00"))})
-has("a gap is named apart from idle in the readout", "no step running 30m 00s", sp.timeline(GAP, at("12:00:00")))
-has("... and drawn hatched like it", 'class="tl-seg idle"', sp.timeline(GAP, at("12:00:00")))
-ok("an empty log has no figure", "", sp.timeline(sp.fold_times([]), TIMES_NOW))
+for text, expected in LEDGER_LINES:
+    line = bd.parse_ledger_line(1, text)
+    ok(f"ledger line: {text[:40]}", expected, (line.task, line.verb, bd.when(line.at) or None, bd.fix_rounds_in(line.rest)))
+ok("a minute-only stamp is an estimate", "estimate", bd.parse_ledger_line(1, "2026-11-27 19:56: Task 1 DONE x").prov)
 
-# On the page: the figure between the bars and the plan, the section gone, the file keeping it.
-timed = sp.with_time_section(board_text, section)
-b = sp.render(timed, now=NOW, times=times)
-check_page("example with a figure", b)
-ok("the figure sits between the progress bars and the plan", True,
-   b.page.index('class="ladder-block"') < b.page.index('class="timeline"') < b.page.index("<h2>Plan</h2>"))
-has("the figure carries its script", "addEventListener", b.page)
-has("the figure is a fold, open by default, that the script restores",
-    '<details class="timeline" id="timeline" data-fold open aria-label="Time per lane and task">', b.page)
-ok("... its summary line the timeline's span", 1,
-   len(re.findall(r'<summary><span class="headline">Timeline&nbsp;· \d+h \d\dm so far</span></summary>', b.page)))
-ok("... before the fold script that restores it", True,
-   b.page.index('id="timeline"') < b.page.index("var prefix") < b.page.index("<main>"))
-ok("... and the cards stay folded", [], re.findall(r'<details class="phase[^>]*\sopen', b.page))
-ok("one fold script for the cards and the figure", 1, b.page.count("var prefix"))
-ok("the progress headline is unaffected", "10 of 19 tasks done · 1 of 4 lanes landed", b.headline)
-b = sp.render(board_text, now=NOW)
-has("no log: one line in the figure's place", sp.NO_TIMES, b.page)
-has("... and no figure", 'class="timeline"', b.page, present=False)
-has("a board with no progress table still gets the figure", 'class="timeline"',
-    render("no-progress-table.md", times=times).page)
+# A step outside the plan opens with "Title: dispatched" and may close with "Title done →" (no colon).
+entries = bd.read_ledger([], [(1, "Rebase: dispatched to the T1 agent — onto P4 7b7280e, keep only 77bbf72"),
+                              (2, "Rebase done → 3e9be4e (on P4 7b7280e + the Compiled row); asan 289/289"),
+                              (3, "Everything done → no step of that name was opened")])
+ok("ledger: 'Rebase: dispatched' then 'Rebase done →' open and close one step; an unopened 'done' is nothing",
+   [("step-rebase", "start"), ("step-rebase", "done"), (None, None)], [(x.task, x.verb) for x in entries])
 
-scratch = Path(tempfile.mkdtemp(prefix="status-board-selftest-"))
+# derive is pure: a landed phase's tasks close in the fold, before any blocker on them is judged.
+rows = BASE + [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
+               ("block", "P2.1", {"id": "B1", "on": "P1.2", "what": "needs P1.2"}, "2026-12-01 09:10:00"),
+               ("phase.land", "P1", {}, "2026-12-01 10:00:00")]
+b = bd.fold(log_of(rows))
+ok("the fold closes a landed phase's tasks (P1.2 ends at the land)", t("2026-12-01 10:00:00"), b.tasks["P1.2"].end.at if b.tasks["P1.2"].end else None)
+first = (bd.derive(b, NOW).tasks["P2.1"].state, b.blockers["B1"].cleared)
+second = (bd.derive(b, NOW).tasks["P2.1"].state, b.blockers["B1"].cleared)
+ok("block P2.1 on P1.2, land P1: the blocker clears at the land on the first derive", ("ready", t("2026-12-01 10:00:00")), first)
+ok("... and derive gives the same answer again", first, second)
+
+# Code quality: no dead tables; one table drives every target kind; step kinds come from STEP_KINDS.
+ok("unused PHASE_STATES, TASK_STATES and TICK_DAYS are gone", [False, False, False],
+   [hasattr(bd, "PHASE_STATES"), hasattr(bd, "TASK_STATES"), hasattr(page, "TICK_DAYS")])
+# A sixth target kind is one row: parse, phrase, satisfaction, existence and the whole gh path follow it.
+issue_met = t("2026-12-01 11:00:00")
+bd.TARGET_KINDS["issue"] = bd.TargetKind(
+    True, None, "issue {value}", None, lambda b, v: (issue_met, f"issue {v} closed") if v == "7" else (None, ""),
+    lambda b, v: v.isdigit(),
+    gh=bd.GhSource("issue:", lambda b, v: ["issue", "view", v, "--json", "state"], "issue {value}",
+                   lambda ctx, b, key, data, phases: [bd.envelope("pr.state", key, {"state": data["state"]}, ctx.now)]))
 try:
-    source, output = scratch / "STATUS.md", scratch / "page.html"
-    source.write_text(board_text, encoding="utf-8")
-    with contextlib.redirect_stdout(io.StringIO()):
-        code = sp.main(["--source", str(source), "--output", str(output),
-                        "--time-log", str(FIXTURES / "time-log.jsonl")])
-    ok("the command line renders", 0, code)
-    has("... with the figure on the page", 'class="timeline"', output.read_text(encoding="utf-8"))
-    has("... and the section in the file", "## Time spent", source.read_text(encoding="utf-8"))
+    b = bd.fold(log_of(BASE + [("block", "P2.1", {"id": "B1", "on": "issue:9", "what": "needs the issue"}, "2026-12-01 09:00:00"),
+                               ("block", "P2.2", {"id": "B2", "on": "issue:7", "what": "needs the other"}, "2026-12-01 09:00:00")]))
+    gh_ctx = bd.Context(Path("."), Path("."), NOW, None, False, None, "sync:gh", {}, print, print)
+    ok("a new TARGET_KINDS row parses, phrases, satisfies and exists with no code edited",
+       (("issue", "9"), "issue 9", (issue_met, "issue 7 closed"), (True, False)),
+       (bd.parse_target("issue:9"), bd.target_phrase("issue:9")[0], bd.satisfied_at(b, "issue:7"),
+        (bd.target_exists(b, "issue:9"), bd.target_exists(b, "issue:x"))))
+    ok("... gh is asked about its live, unmet blockers only, with the row's query",
+       (["issue:9"], ["issue", "view", "9", "--json", "state"]),
+       ([k for k in bd.gh_wanted(b) if k.startswith("issue:")], bd.gh_query(b, "issue:9")))
+    events, problems = bd.gh_events(gh_ctx, b, {"issue:9": {"state": "closed"}})
+    ok("... and its answer makes the row's events", [("pr.state", "issue:9", {"state": "closed"})],
+       [(e["type"], e["ref"], e["data"]) for e in events])
+    ok("... a failed read is named by the row's label", ["gh: cannot read issue 9"], bd.gh_events(gh_ctx, b, {"issue:9": None})[1])
 finally:
-    shutil.rmtree(scratch, ignore_errors=True)
+    del bd.TARGET_KINDS["issue"]
+real_step_kinds = bd.STEP_KINDS
+bd.STEP_KINDS = (*real_step_kinds, "bench")
+try:
+    ok("a new STEP_KINDS row is a step kind with no code edited", "bench", bd.step_kind("nightly-bench"))
+finally:
+    bd.STEP_KINDS = real_step_kinds
+ok("every step kind maps to itself", list(bd.STEP_KINDS), [bd.step_kind(k) for k in bd.STEP_KINDS])
 
-# ============================================================================================
-# The command line, in throwaway repositories
-# ============================================================================================
+# Open-task lists are a running phase's only: a waiting, blocked or ready one shows a count and its next task.
+rows = BASE + [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
+               ("phase.set", "P1", {"needs": ["P2"], "need_tasks": ["2", "3"]}, "2026-12-01 09:00:00"),
+               ("phase.add", "P3", {"name": "Three", "needs": ["P1"]}, "2026-12-01 09:00:00"),
+               ("plan.import", "P3", {"path": "p3.md", "tasks": [["1", "first of three"], ["2", "second"]]}, "2026-12-01 09:00:00"),
+               ("task.start", "P2.1", {}, "2026-12-01 09:01:00"), ("task.done", "P2.1", {}, "2026-12-01 09:02:00"),
+               ("note", "P2", {"text": "older note"}, "2026-12-01 09:03:00"), ("note", "P2", {"text": "newest note"}, "2026-12-01 09:04:00"),
+               ("block", "P2", {"id": "B1", "on": "owner:a decision", "what": "w"}, "2026-12-01 09:05:00")]
+structure = bd.fold(log_of(rows))
+structure_html = page.render(structure, NOW)
+p1_html = structure_html[structure_html.find('id="p1"'):structure_html.find('</details>', structure_html.find('id="p1"'))]
+ok("a running phase lists its open tasks; a run one need holds names its blocker once", (3, True, 1),
+   (len(re.findall(r'<li id="p1-t', p1_html)), "holds the next 1 too" in p1_html, p1_html.count('<span class="tnote">')))
+for pid, state, line in (("P2", "blocked", "1 to go · next: 2 y"), ("P3", "waiting", "2 to go · next: 1 first of three")):
+    html_of = structure_html[structure_html.find(f'id="{pid.lower()}"'):]
+    html_of = html_of[:html_of.find("</details>")]
+    ok(f"a {state} phase's unstarted tasks are a count and the next task's title", (state, True, 0),
+       (bd.derive(structure, NOW).phases[pid].state, line in html_of, len(re.findall(rf'<li id="{pid.lower()}-t', html_of))))
+
+p2_html = structure_html[structure_html.find('id="p2"'):]
+p2_html = p2_html[:p2_html.find("</details>")]
+ok("a blocked phase is compact: no task strip, only its newest note", (False, True, False),
+   ('class="strip"' in p2_html, "newest note" in p2_html, "older note" in p2_html))
+
+def check_page(html_text: str, label: str, hash_value: str, anchors: tuple = ()):
+    """What every rendered page must be: balanced, self-contained, anchored, themed."""
+    class Parser(HTMLParser):
+        VOID = {"meta", "br", "img", "input", "link", "hr"}
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.stack: list[str] = []
+            self.errors: list[str] = []
+            self.ids: set[str] = set()
+            self.hrefs: list[str] = []
+            self.urls: list[str] = []
+            self.rows: list[str] = []
+            self._in_summary = 0
+            self._text: list[str] = []
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if a.get("id"):
+                if a["id"] in self.ids:
+                    self.errors.append(f"duplicate id {a['id']}")
+                self.ids.add(a["id"])
+            if tag == "a" and a.get("href", "").startswith("#"):
+                self.hrefs.append(a["href"][1:])
+            for v in a.values():
+                if v and re.search(r"https?://", v):
+                    self.urls.append(v)
+            if tag == "summary" and self.stack and self.stack[-1] == "details" and "phase" in (self._last_details or ""):
+                self._in_summary += 1
+                self._text = []
+            if tag == "details":
+                self._last_details = a.get("class", "")
+            if tag not in self.VOID:
+                self.stack.append(tag)
+
+        _last_details = ""
+
+        def handle_endtag(self, tag):
+            if tag in self.VOID:
+                return
+            if not self.stack or self.stack[-1] != tag:
+                self.errors.append(f"</{tag}> closes <{self.stack[-1] if self.stack else None}>")
+                return
+            self.stack.pop()
+            if tag == "summary" and self._in_summary:
+                self._in_summary -= 1
+                self.rows.append(" ".join("".join(self._text).split()))
+
+        def handle_data(self, data):
+            if self._in_summary:
+                self._text.append(data + " ")
+            for url in re.findall(r"https?://\S+", data):
+                self.urls.append(url)
+
+    parser = Parser()
+    parser.feed(html_text)
+    ok(f"{label}: the page parses with balanced tags", [], parser.errors + ([f"unclosed {parser.stack}"] if parser.stack else []))
+    ok(f"{label}: no http URL but artifact links", [], [u for u in parser.urls if not u.startswith("https://claude.ai/artifact/")])
+    ok(f"{label}: every #anchor target exists", [], sorted({h for h in parser.hrefs if h not in parser.ids}))
+    for anchor_id in anchors:
+        ok(f"{label}: anchor #{anchor_id} exists", True, anchor_id in parser.ids)
+    has(f"{label}: the page carries its hash for the post-artifact hook", f'<meta name="board-hash" content="{hash_value}">', html_text)
+    has(f"{label}: theme tokens: dark under prefers-color-scheme", ':root:not([data-theme="light"])', html_text)
+    has(f"{label}: theme tokens: forced dark", ':root[data-theme="dark"]', html_text)
+    has(f"{label}: folds are remembered, storage guarded", "try { localStorage.setItem", html_text)
+
+    return parser
 
 
-def remove(path: Path) -> None:
-    def force(func, target, _):
-        os.chmod(target, stat.S_IWRITE)
-        func(target)
+# =================================================================================================
+# A board of live size (synthetic): the page budget holds for a whole run, not just the fixture
+# =================================================================================================
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=force)
-    else:
-        shutil.rmtree(path, onerror=force)
+
+# The live run's shape (2026-12-01): phases by state, and per state (plan tasks, tasks done).
+LIVE_SHAPE = (("landed", 11, 16, 16), ("running", 3, 18, 8), ("blocked", 5, 18, 2), ("ready", 2, 17, 11),
+              ("waiting", 8, 14, 0))
+
+
+def synthetic_rows() -> tuple[list[tuple], datetime.datetime]:
+    """A board shaped like the live run: 29 phases (11 landed, 3 running, 5 blocked, 2 ready, 8 waiting),
+    about 230 open tasks, 375 decisions and 4,000 events. A started phase carries what a live one does: a
+    branch, fix rounds, idle stalls, long notes, and blockers on several of its tasks."""
+    rows: list[tuple] = []
+    clock = [t("2026-11-01 08:00:00")]
+
+    def at(minutes: int = 3) -> str:
+        clock[0] += datetime.timedelta(minutes=minutes)
+        return bd.when(clock[0])
+
+    shapes = [(state, size, done) for state, count, size, done in LIVE_SHAPE for _ in range(count)]
+    running = [p for p, (state, _, _) in enumerate(shapes, 1) if state == "running"]
+    rows.append(("board.init", None, {"title": "Synthetic run", "name": "synthetic"}, at()))
+    for p, (state, size, _) in enumerate(shapes, 1):
+        needs = [f"P{p - 1}"] if state == "landed" and p % 3 == 0 else \
+            [f"P{running[p % 3]}", f"P{running[(p + 1) % 3]}"] if state == "waiting" else []
+        rows.append(("phase.add", f"P{p}", {"name": f"Phase {p}: a name of an ordinary length", "needs": needs,
+                                            "goal": "What this phase delivers, in one sentence of a plan's usual "
+                                                    "length, naming the parts a reader looks for."}, at(0)))
+        rows.append(("plan.import", f"P{p}", {"path": f"p{p}.md", "tasks": [
+            [str(n), f"Task {n} of phase {p}, titled the way a plan titles its tasks"] for n in range(1, size + 1)]}, at(0)))
+    decided = 0
+    blocker = 0
+    for p, (state, _, done) in enumerate(shapes, 1):
+        if state != "waiting":
+            rows.append(("phase.set", f"P{p}", {"branch": f"feature/phase-{p}-of-the-run"}, at(0)))
+        for n in range(1, done + 1):
+            ref = f"P{p}.{n}"
+            rows.append(("task.start", ref, {}, at(75)))  # tasks are hours apart: the timeline draws each
+            rows.append(("task.step", ref, {"step": "implement", "title": "Implement", "kind": "implement"}, at()))
+            rows.append(("task.step-done", ref, {"step": "implement"}, at(20)))
+            rows.append(("task.report", ref, {}, at()))
+            if n % 2 == 0:
+                rows.append(("task.fix", ref, {}, at()))
+            rows.append(("task.step", ref, {"step": "review", "title": "Review", "kind": "review"}, at()))
+            rows.append(("task.step-done", ref, {"step": "review", "note": "spec PASS, quality PASS"}, at(15)))
+            rows.append(("task.done", ref, {"note": "review clean after 1 fix round"}, at()))
+            if n % 3 == 0:
+                rows.append(("note", f"P{p}", {"text": f"Task {n} merged into the lane; gates green on every preset, "
+                                                       "coverage unchanged, and the review found nothing left open."}, at()))
+            if decided < 375 and n % 2 == 0:
+                for _ in range(3):
+                    decided += 1
+                    rows.append(("decide", None, {"text": f"Ruling {decided}: keep the table the single source; "
+                                                          "a sixth case is a row, never a branch.",
+                                                  "by": "ruling", "phase": f"P{p}"}, at()))
+        if state in ("blocked", "ready"):
+            since = bd.when(clock[0])
+            rows.append(("idle", f"P{p}", {"since": since, "what": "build ended unnoticed — nudged"}, at(40)))
+            rows.append(("note", f"P{p}", {"text": "Fix round 1 paused for the night at a pushed head; CI ran the "
+                                                   "GCC and coverage rows, all green but one false positive in a "
+                                                   "file another phase owns, which its own CI rows pass."}, at()))
+        if state == "landed":
+            rows.append(("phase.land", f"P{p}", {"pr": f"isoline#{p}"}, at()))
+        elif state == "running":
+            rows.append(("task.start", f"P{p}.{done + 1}", {}, at()))
+        elif state == "blocked":
+            for n in range(done + 1, done + 4):
+                blocker += 1
+                rows.append(("block", f"P{p}.{n}", {"id": f"B{blocker}", "on": f"P{running[n % 3]}",
+                                                    "what": "this task needs the running phase's merge first"}, at()))
+            blocker += 1
+            rows.append(("block", f"P{p}", {"id": f"B{blocker}", "on": f"P{running[p % 3]}",
+                                            "what": "its next task needs the running phase's merge"}, at()))
+    while decided < 375:
+        decided += 1
+        rows.append(("decide", None, {"text": f"Ruling {decided}: the backward-copy bar is the later phase's, not "
+                                              "this one's — the kernel is the interpreter's copy path.",
+                                      "by": "ruling", "phase": f"P{running[decided % 3]}"}, at()))
+    for n in range(1, 7):
+        rows.append(("import.unresolved", f"P{n}", {"id": str(n), "text": f"STATUS.md side-lane row {n} (landed): "
+                                                                     "no time-log group names it; left out"}, at(0)))
+    for n in range(1, 21):
+        rows.append(("followup.add", None, {"id": f"F{n}", "text": f"Follow-up {n}: a later improvement."}, at()))
+    while len(rows) < 4000:
+        rows.append(("note", f"P{running[0]}", {"text": "Gates running; nothing to report yet."}, at(1)))
+    return rows, clock[0] + datetime.timedelta(minutes=10)
+
+
+SYNTHETIC, SYNTHETIC_NOW = synthetic_rows()
+synthetic = bd.fold(log_of(SYNTHETIC))
+synthetic_html = page.render(synthetic, SYNTHETIC_NOW)
+size = len(synthetic_html.encode())
+synthetic_states = [p.state for p in bd.derive(synthetic, SYNTHETIC_NOW).phases.values()]
+ok("synthetic board shaped like the live one: ~4,000 events, ~230 open tasks, 375 decisions, its phases by state",
+   (True, True, 375, sum(c for _, c, _, _ in LIVE_SHAPE), {state: c for state, c, _, _ in LIVE_SHAPE}),
+   (3900 <= len(SYNTHETIC) <= 4100, 220 <= sum(1 for x in synthetic.tasks.values() if x.state not in ("done", "dropped")) <= 240,
+    len(synthetic.decisions), len(synthetic.phases), {s: synthetic_states.count(s) for s in set(synthetic_states)}))
+
+def state_bytes(html_text: str, state: str) -> int:
+    """The bytes of every phase body in `state` on a page."""
+    return sum(html_text.find("</details>", m.end()) - m.start()
+               for m in re.finditer(rf'<details class="phase {state}" id="[^"]+"', html_text))
+
+
+timeline_bytes = len(re.search(r'<section aria-label="Timeline".*?</section>', synthetic_html, re.S).group(0))
+ok("the synthetic page weighs what the live one did where it is heaviest (blocked phases ≥ 9 KB, timeline ≥ 14 KB)",
+   (True, True), (state_bytes(synthetic_html, "blocked") >= 9000, timeline_bytes >= 14000))
+ok(f"synthetic page {size // 1024} KB is at most 100 KB (headroom under the {PAGE_BUDGET // 1024} KB budget)", True,
+   size <= 100 * 1024)
+check_page(synthetic_html, "synthetic page", synthetic.hash, ("p1", "p29", "decisions"))
+decisions_html = synthetic_html[synthetic_html.find('id="decisions"'):synthetic_html.find('id="followups"')]
+ok("the page holds the latest 25 decisions, no more", 25, decisions_html.count("<li><time>"))
+has("... and counts the rest, with where to read them", "350 earlier decisions", decisions_html)
+
+
+def phase_html(html_text: str, pid: str) -> str:
+    start = html_text.find(f'id="{bd.anchor(pid)}"')
+    end = html_text.find('<details class="phase', start + 1)
+    return html_text[start:end if end > 0 else len(html_text)]
+
+
+p1_html = phase_html(synthetic_html, "P1")
+ok("a landed phase: no task list and no strip, only the row and its totals", (False, False, True),
+   ('class="tasks"' in p1_html, 'class="strip"' in p1_html, "Tasks</dt><dd>16/16" in p1_html))
+p12_html = phase_html(synthetic_html, "P12")
+ok("a running phase: its done tasks collapse to a count", (True, False),
+   ("✓ 8 done" in p12_html, 'id="p12-t1"' in p12_html))
+
+
+# =================================================================================================
+# The CLI: a temp repository with a linked worktree; a fixed clock
+# =================================================================================================
+
+GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+for key in ("STATUS_BOARD", "CLAUDE_SESSION_ID", "STATUS_BOARD_BY", "GIT_DIR", "GIT_WORK_TREE"):
+    GIT_ENV.pop(key, None)
+
+
+def git(*args: str, cwd: Path, env: dict | None = None) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, env=env or GIT_ENV, capture_output=True, text=True, check=True).stdout.strip()
+
+
+class Clock:
+    def __init__(self, start: datetime.datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime.datetime:
+        return self.now
+
+    def tick(self, minutes: int = 1) -> None:
+        self.now += datetime.timedelta(minutes=minutes)
+
+
+def run(argv: list[str], clock: Clock, env: dict, stdin: str = "") -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    rc = bd.main(argv, clock=clock, env=env, stdin=io.StringIO(stdin), stdout=out, stderr=err)
+    return rc, out.getvalue(), err.getvalue()
 
 
 tmp = Path(tempfile.mkdtemp(prefix="status-board-selftest-"))
+have_git = shutil.which("git") is not None
 try:
-    (tmp / "gitconfig").write_text("", encoding="utf-8")
-    env = dict(os.environ, GIT_CONFIG_GLOBAL=str(tmp / "gitconfig"), GIT_CONFIG_NOSYSTEM="1",
-               GIT_AUTHOR_NAME="selftest", GIT_AUTHOR_EMAIL="selftest@example.invalid",
-               GIT_COMMITTER_NAME="selftest", GIT_COMMITTER_EMAIL="selftest@example.invalid")
+    if not have_git:
+        skipped.append("CLI, hooks, sync and import cases (git is not on PATH)")
+        raise StopIteration
+    repo = tmp / "repo"
+    repo.mkdir()
+    git("init", "-q", "-b", "main", cwd=repo)
+    (repo / "f").write_text("x\n")
+    git("add", "f", cwd=repo)
+    git("commit", "-q", "-m", "one", "--date", "2026-12-01T08:30:00", cwd=repo,
+        env={**GIT_ENV, "GIT_COMMITTER_DATE": "2026-12-01T08:30:00"})
+    git("worktree", "add", "-q", "-b", "lane", str(tmp / "lane"), cwd=repo)
+    env = {"HOME": str(tmp / "home"), "STATUS_BOARD_STATE": str(tmp / "state"), "PATH": os.environ.get("PATH", "")}
+    os.environ.update({k: v for k, v in GIT_ENV.items() if k.startswith("GIT_")})
+    clock = Clock(t("2026-12-01 09:00:00"))
+    plan = tmp / "p7.md"
+    plan.write_text("# P7\n### Task 1: One\n### Task 2: Two\n### Task 3: Three (owner, 2026-11-28)\n", encoding="utf-8")
+    R = str(repo)
+    L = str(tmp / "lane")
 
-    def run(*args, cwd: Path) -> subprocess.CompletedProcess:
-        return subprocess.run(list(args), cwd=cwd, env=env, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace")
+    rc, out, err = run(["-C", R, "init", "isoline", "--title", "Isoline", "--repo", "isoline"], clock, env)
+    ok("init", (0, ""), (rc, err))
+    store = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=repo)) / "status-board" / "isoline"
+    ok("the store lives in the common dir", True, (store / "events.jsonl").is_file())
+    ok("boards.json names the default board", {"default": "isoline"},
+       json.loads((store.parent / "boards.json").read_text()))
+    ok("the store is not in git status", "", git("status", "--porcelain", cwd=repo))
 
-    def page_script(*args, cwd: Path) -> subprocess.CompletedProcess:
-        return run(sys.executable, str(SCRIPT), *args, cwd=cwd)
+    steps = [
+        (["-C", R, "phase", "add", "P5", "Compiler"], 0),
+        (["-C", L, "phase", "add", "P7", "Code memory", "--plan", str(plan), "--needs", "P5"], 0),
+        (["-C", L, "import-plan", "P7"], 0),
+        (["-C", R, "land", "P5", "--pr", "isoline#32"], 0),
+        (["-C", L, "start", "P7.1"], 0),
+        (["-C", R, "report", "P7.1"], 0),
+        (["-C", R, "fix", "P7.1"], 0),
+        (["-C", R, "step", "P7.1", "gate", "Full gate"], 0),
+        (["-C", R, "step-done", "P7.1", "gate", "--note", "green"], 0),
+        (["-C", R, "done", "P7.1", "--note", "clean after 1 fix round"], 0),
+        (["-C", R, "start", "P7.rebase", "--extra", "Rebase onto P5"], 0),
+        (["-C", R, "note", "P7", "rebasing"], 0),
+        (["-C", R, "block", "P7.3", "--on", "owner:CII badge", "badge first"], 0),
+        (["-C", R, "followup", "add", "pool over arena", "--phase", "P7"], 0),
+        (["-C", R, "decide", "go easy on RAM"], 0),
+        (["-C", R, "idle", "P7", "--since", "2026-12-01 09:05:00", "build ended unnoticed"], 0),
+    ]
+    for argv, expected in steps:
+        clock.tick()
+        rc, out, err = run(argv, clock, env)
+        ok(f"board.py {' '.join(argv[2:4])}", expected, rc)
+        if rc != expected:
+            print(err, file=sys.stderr)
+    ok("worktree and main checkout wrote one store", 17, bd.read_log(store).seq)
+    rc, out, _ = run(["-C", R, "status"], clock, env)
+    ok("status is at most six lines", True, 0 < len(out.splitlines()) <= 6)
+    has("status names the waiting-on-you blocker", "waiting on you: B1 CII badge (P7.3)", out)
+    rc, out, _ = run(["-C", R, "graph", "P7"], clock, env)
+    has("graph: P7 waits on the owner blocker its task holds", "P7 [running] waits on: owner:CII badge (P7.3)", out)
+    rc, out, _ = run(["-C", R, "log", "--tail", "2"], clock, env)
+    ok("log --tail 2", 2, len(out.splitlines()))
+    b = bd.derive(bd.fold(bd.read_log(store)), clock.now)
+    ok("P7 after the run: running (the extra runs), 1/3", ("running", (1, 3)), (b.phases["P7"].state, bd.counts(b, b.phases["P7"])))
+    ok("the plan title drops a trailing (owner, …) aside", "Three", b.tasks["P7.3"].title)
+    ok("fix opened step fix-1", ["fix-1", "gate"], list(b.tasks["P7.1"].steps))
 
-    def time_script(*args, cwd: Path) -> subprocess.CompletedProcess:
-        return run(sys.executable, str(TIME_SCRIPT), *args, cwd=cwd)
+    REFUSALS = [
+        ("unknown phase", ["start", "P9.1"], "unknown phase P9"),
+        ("a task id the plan lacks", ["start", "P7.9"], "P7's plan has no task 9"),
+        ("a second start", ["start", "P7.rebase", "--extra", "x"], "already started"),
+        ("done for a task never started", ["done", "P7.2"], "never started; --start-too"),
+        ("--at in the future", ["note", "P7", "x", "--at", "2026-12-02 00:00:00"], "in the future"),
+        ("--at without seconds", ["note", "P7", "x", "--at", "2026-12-01 09:00"], "seconds included"),
+        ("--at before the task's start", ["done", "P7.rebase", "--at", "2026-12-01 08:00:00"], "before P7.rebase's start"),
+        ("a block whose target does not exist", ["block", "P7.2", "--on", "P99", "x"], "--on P99: no such phase"),
+        ("a needs cycle", ["phase", "set", "P5", "--needs", "P7"], "cycle: P5 → P7 → P5"),
+        ("a second land", ["land", "P5"], "P5 landed at"),
+        ("undo of an event that is not the latest of its ref", ["undo", "6", "x"], "only the latest event of P7.1"),
+        ("--commit that git cannot read", ["note", "P7", "x", "--commit", "deadbeef"], "cannot read commit"),
+    ]
+    for name, argv, message in REFUSALS:
+        clock.tick()
+        rc, out, err = run(["-C", R] + argv, clock, env)
+        ok(f"refused: {name} (exit 1)", 1, rc)
+        has(f"refused: {name} says why", message, err)
+    ok("refusals wrote nothing", 17, bd.read_log(store).seq)
+    rc, _, err = run(["-C", R, "bogus"], clock, env)
+    ok("a usage error exits 2", 2, rc)
+    rc, _, err = run(["-C", R, "done", "P7.rebase"], clock, {**env, "STATUS_BOARD_BY": "lane"})
+    ok("a lane session may not log done (owner ruling 2)", (1, True), (rc, "may only note and block" in err))
+    rc, _, _ = run(["-C", R, "note", "P7", "lane note"], clock, {**env, "STATUS_BOARD_BY": "lane"})
+    ok("... but may note", 0, rc)
+    rc, out, _ = run(["-C", R, "commits", "P7.1", "HEAD"], clock, env)
+    ok("commits reads git", (0, True), (rc, "task.commits P7.1" in out))
+    seq = bd.read_log(store).seq
+    rc, out, _ = run(["-C", R, "undo", str(seq), "wrong"], clock, env)
+    ok("undo the latest event", 0, rc)
+    rc, _, err = run(["-C", R, "undo", str(seq + 1), "x"], clock, env)
+    ok("an undo cannot be undone", (1, True), (rc, "cannot be undone" in err))
+    rc, _, _ = run(["--board", str(store), "note", "P7", "by dir"], clock, env)
+    ok("--board DIR works from anywhere", 0, rc)
+    rc, _, _ = run(["note", "P7", "by env"], clock, {**env, "STATUS_BOARD": str(store)})
+    ok("$STATUS_BOARD works from anywhere", 0, rc)
 
-    loose = tmp / "loose"
-    loose.mkdir()
-    r = page_script(cwd=loose)
-    ok("outside git without --source: refused", (1, True),
-       (r.returncode, "not inside a git repository" in r.stderr))
+    # Concurrency: 8 writers × 200 appends, one store.
+    conc = tmp / "conc"
+    conc.mkdir()
+    writer = ("import sys; sys.path.insert(0, %r); import board as bd, datetime\n"
+              "from pathlib import Path\nd = Path(sys.argv[1]); now = datetime.datetime(2026, 12, 1, 9)\n"
+              "for i in range(200):\n    with bd.locked(d):\n        log = bd.read_log(d)\n"
+              "        bd.append(d, log, [bd.envelope('note', 'P1', {'text': sys.argv[2] + str(i)}, now)])\n") % str(HERE)
+    procs = [subprocess.Popen([sys.executable, "-c", writer, str(conc), f"w{n}-"]) for n in range(8)]
+    codes = [p.wait() for p in procs]
+    lines = (conc / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ok("concurrency: every writer exits 0", [0] * 8, codes)
+    ok("concurrency: 1,600 lines", 1600, len(lines))
+    ok("concurrency: contiguous seq, every line parses", list(range(1, 1601)), [json.loads(line)["seq"] for line in lines])
 
-    shutil.copy(FIXTURES / "blocked.md", tmp / "timed.md")
-    r = page_script("--source", str(tmp / "timed.md"), "--time-log", str(FIXTURES / "time-log.jsonl"),
-                    "--output", str(tmp / "timed.html"), cwd=tmp)
-    ok("--time-log: the section comes from the log named, with no warning", (0, True, ""),
-       (r.returncode, "; 5 timed tasks;" in r.stdout, r.stderr))
-    has("... and is written into the board", "| 1.2 | Cache \\| content keys | 2026-03-21 09:10:00 | 1h 00m "
-        "| 1m 00s | 1h 01m | — | 0 |", (tmp / "timed.md").read_text(encoding="utf-8"))
-    (tmp / "broken.jsonl").write_text("not json\n", encoding="utf-8")
-    r = page_script("--source", str(tmp / "timed.md"), "--time-log", str(tmp / "broken.jsonl"),
-                    "--output", str(tmp / "timed.html"), cwd=tmp)
-    ok("a line the log cannot read is a render warning",
-       "warning: time log line 1 is not a stamped record; skipped", r.stderr.strip())
+    # A last line still in flight is ignored by readers.
+    with (conc / "events.jsonl").open("a", encoding="utf-8") as f:
+        f.write('{"seq": 1601, "at": "2026')
+    ok("a torn last line is ignored", 1600, bd.read_log(conc).seq)
 
-    r = run(sys.executable, "-c",
-            "import runpy, sys; sys.modules['markdown'] = None; sys.argv = ['status_page.py']; "
-            f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')", cwd=loose)
-    ok("without the markdown package: exit 1 and one line naming the fix",
-       (1, "status_page.py needs the markdown package: pip install markdown"),
-       (r.returncode, r.stderr.strip()))
+    # A store from a newer schema refuses writes (mistakes D4).
+    newer = tmp / "newer"
+    newer.mkdir()
+    (newer / "events.jsonl").write_text(json.dumps({"seq": 1, "schema": 3, "type": "board.init", "at": "2026-12-01 09:00:00",
+                                                    "logged": "2026-12-01 09:00:00", "data": {}}) + "\n")
+    rc, _, err = run(["--board", str(newer), "phase", "add", "P1", "x"], clock, env)
+    ok("a newer schema refuses writes", (1, True), (rc, "schema 3" in err))
 
-    if shutil.which("git") is None:
-        skipped.append("git cases (git not on PATH)")
-    else:
-        repo = tmp / "repo"
-        run("git", "init", "-q", str(repo), cwd=tmp)
-        shutil.copy(FIXTURES / "example.md", repo / "STATUS.md")
-        exclude = repo / ".git" / "info" / "exclude"
-        exclude.parent.mkdir(exist_ok=True)
-        with open(exclude, "a", encoding="utf-8") as f:
-            f.write("/STATUS.md\n")
-        (repo / "sub").mkdir()
+    # Render, the publish line, and auto-render after every event.
+    out_page = tmp / "scratch" / "status-board.html"
+    rc, out, _ = run(["-C", R, "render", "--out", str(out_page)], clock, env)
+    has("render prints the publish line for a first publish", f'publish: {out_page} → {bd.NEW_ARTIFACT}', out)
+    rc, out, _ = run(["-C", R, "published", "--url", "https://claude.ai/artifact/AbC123"], clock, env)
+    ok("published records the url", (0, True), (rc, "AbC123" in out))
+    rc, out, _ = run(["-C", R, "check"], clock, env)
+    ok("check is silent when the page is current", "", out)
+    clock.tick()
+    rc, out, _ = run(["-C", R, "note", "P7", "auto-rendered"], clock, env)
+    has("an event auto-renders and names the publish", "publish: " + str(out_page) + " → https://claude.ai/artifact/AbC123", out)
+    has("the auto-rendered page holds the new note", "auto-rendered", out_page.read_text(encoding="utf-8"))
 
-        r = page_script(cwd=repo / "sub")
-        main_page = repo / ".git" / "status-board.html"
-        ok("from a subdirectory: exit 0", 0, r.returncode)
-        ok("the default output lands in the working tree's git dir", True, main_page.is_file())
-        has("the summary line is ASCII and carries the headline",
-            "10 of 19 tasks done, 1 of 4 lanes landed)", r.stdout)
-        ok("git sees nothing the board wrote", "", run("git", "status", "--porcelain", cwd=repo).stdout)
-        ok("with no time log yet, the board says so after its plan, and nothing else changes",
-           (True, head + EMPTY + "\n" + tail),
-           ("; no timed work;" in r.stdout, (repo / "STATUS.md").read_text(encoding="utf-8")))
+    check_page(out_page.read_text(encoding="utf-8"), "CLI page", bd.read_log(store).hash, ("p7", "p5", "p7-t3"))
 
-        # Every worktree has a board of its own, so sessions in different worktrees run in
-        # parallel: its own STATUS.md, its own page and its own URL, none shared with another.
-        run("git", "commit", "-q", "--allow-empty", "-m", "fixture", cwd=repo)
-        worktree = tmp / "wt"
-        run("git", "worktree", "add", "-q", "-b", "selftest-wt", str(worktree), cwd=repo)
-        r = page_script(cwd=worktree)
-        ok("a linked worktree without a STATUS.md of its own does not render the main tree's",
-           (1, True), (r.returncode, r.stderr.strip().replace("\\", "/").endswith("wt/STATUS.md: no such file")))
-        shutil.copy(FIXTURES / "blocked.md", worktree / "STATUS.md")
-        main_before = main_page.read_text(encoding="utf-8")
-        r = page_script(cwd=worktree)
-        worktree_page = repo / ".git" / "worktrees" / "wt" / "status-board.html"
-        ok("from a linked worktree: exit 0", 0, r.returncode)
-        has("... it renders its own STATUS.md", "7 of 13 tasks done, 1 of 4 lanes landed)", r.stdout)
-        ok("... into its own git dir", True, worktree_page.is_file())
-        ok("... and leaves the main tree's page alone", main_before, main_page.read_text(encoding="utf-8"))
-        ok("the shared exclude covers the worktree's STATUS.md: it stays clean",
-           "", run("git", "status", "--porcelain", cwd=worktree).stdout)
+    # =============================================================================================
+    # Hooks (design §7): recorded stdin JSON per mode
+    # =============================================================================================
 
-        # The time log is the worktree's own too, beside its page. The times come from the clock,
-        # so these cases compare against the commits' own dates, not values fixed in advance.
-        r = time_script("start", "1.1", "Reader", cwd=worktree)
-        ok("time_log.py from a linked worktree: exit 0", 0, r.returncode)
-        ok("... into the worktree's own git dir, not the main tree's", (True, False),
-           ((repo / ".git" / "worktrees" / "wt" / sp.TIME_LOG).is_file(), (repo / ".git" / sp.TIME_LOG).is_file()))
-        run("git", "commit", "-q", "--allow-empty", "-m", "one", cwd=worktree)
-        run("git", "commit", "-q", "--allow-empty", "-m", "two", cwd=worktree)
-        first, last = run("git", "show", "-s", "--format=%ad", f"--date=format-local:{sp.STAMP_FORMAT}",
-                          "HEAD~1", "HEAD", cwd=worktree).stdout.split("\n")[:2]
-        r = time_script("report", "1.1", "--commit", "HEAD~1", cwd=worktree)
-        ok("report --commit takes the commit's author date", (0, True),
-           (r.returncode, r.stdout.strip().endswith(f" report 1.1 at {first}")))
-        time_script("step", "1.1", "build", "Build and test", cwd=worktree)
-        r = time_script("step-commits", "1.1", "build", "HEAD~2..HEAD", cwd=worktree)
-        ok("step-commits reads a range: its count, first and last author dates", (0, True),
-           (r.returncode, r.stdout.strip().endswith(f" step-commits 1.1 build: 2, {first} to {last}")))
-        for rev, message in (("HEAD..HEAD", "HEAD..HEAD names no commits"),
-                             ("no-such-rev", "git cannot read no-such-rev")):
-            r = time_script("step-commits", "1.1", "build", rev, cwd=worktree)
-            ok(f"step-commits refuses {rev}", (1, f"error: {message}"), (r.returncode, r.stderr.strip()))
+    def hook(mode: str, payload: dict, hook_env: dict | None = None) -> tuple[int, str]:
+        rc, out, _ = run(["check", "--hook", mode], clock, hook_env or env, json.dumps(payload))
+        return rc, out.strip()
+
+    ok("prompt: an unattached session is silent", (0, ""), hook("prompt", {"session_id": "s1", "cwd": R}))
+    ok("post-bash: a command without board.py is ignored", (0, ""),
+       hook("post-bash", {"session_id": "s1", "cwd": R, "tool_input": {"command": "ls"}}))
+    ok("... and attaches nothing", {}, bd.read_json(tmp / "state" / "sessions.json", {}))
+    hook("post-bash", {"session_id": "s1", "cwd": "/", "tool_input": {"command": f"python3 board.py -C {R} render"}})
+    ok("post-bash: board.py -C attaches the session", str(store), bd.read_json(tmp / "state" / "sessions.json", {}).get("s1", {}).get("board_dir"))
+    hook("post-bash", {"session_id": "s2", "cwd": "/", "tool_input": {"command": f"STATUS_BOARD={store} python3 board.py note P7 x"}})
+    ok("post-bash: STATUS_BOARD= in the command attaches", str(store), bd.read_json(tmp / "state" / "sessions.json", {}).get("s2", {}).get("board_dir"))
+    ok("post-bash: a render does not make the page's owner", None, bd.read_json(store / "publish.json", {}).get("owner"))
+    before_failed = (store / "publish.json").read_text(encoding="utf-8")
+    hook("post-artifact", {"session_id": "s2", "cwd": R, "tool_input": {"file_path": str(out_page), "url": "https://claude.ai/artifact/Fail1"},
+                           "tool_response": {"interrupted": True}})
+    ok("post-artifact: an interrupted publish records nothing and owns nothing", before_failed,
+       (store / "publish.json").read_text(encoding="utf-8"))
+    hook("post-artifact", {"session_id": "s2", "cwd": R, "tool_input": {"file_path": str(out_page)}},
+         {**env, "STATUS_BOARD_BY": "lane"})
+    ok("post-artifact: a lane session's publish is recorded, but owns nothing", (None, bd.page_meta(out_page)["hash"]),
+       tuple(bd.read_json(store / "publish.json", {}).get(k) for k in ("owner", "published_hash")))
+    hook("post-bash", {"session_id": "s3", "cwd": "/", "tool_input": {
+        "command": f"STATUS_BOARD_BY=lane python3 board.py -C {R} note P7 from a lane"}})
+    hook("post-artifact", {"session_id": "s3", "cwd": R, "tool_input": {"file_path": str(out_page)}})
+    ok("post-artifact: a session attached as a lane owns nothing either", None, bd.read_json(store / "publish.json", {}).get("owner"))
+    hook("post-bash", {"session_id": "s4", "cwd": "/", "tool_input": {"command": f"python3 board.py -C {R} status"},
+                       "tool_response": {"stdout": "", "stderr": "", "interrupted": True}})
+    ok("post-bash: an interrupted board.py command attaches nothing", False, "s4" in bd.read_json(tmp / "state" / "sessions.json", {}))
+    hook("post-artifact", {"session_id": "s1", "cwd": R, "tool_input": {"file_path": str(out_page)}})
+    ok("post-artifact: the publishing session owns the page", "s1", bd.read_json(store / "publish.json", {}).get("owner"))
+    for variable in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"):
+        run(["-C", R, "attach"], clock, {**env, variable: f"via-{variable}"})
+        ok(f"the session id comes from {variable}", str(store),
+           bd.read_json(tmp / "state" / "sessions.json", {}).get(f"via-{variable}", {}).get("board_dir"))
+    run(["-C", R, "attach"], clock, {**env, "CLAUDE_CODE_SESSION_ID": "new", "CLAUDE_SESSION_ID": "old"})
+    ok("CLAUDE_CODE_SESSION_ID wins over CLAUDE_SESSION_ID", (True, False),
+       tuple(k in bd.read_json(tmp / "state" / "sessions.json", {}) for k in ("new", "old")))
+    run(["-C", R, "render"], clock, {**env, "CLAUDE_CODE_SESSION_ID": "renderer"})
+    ok("a CLI render with a session id does not make the page's owner", "s1", bd.read_json(store / "publish.json", {}).get("owner"))
+    run(["-C", R, "published"], clock, {**env, "CLAUDE_CODE_SESSION_ID": "publisher"})
+    ok("board.py published makes its session the page's owner", "publisher", bd.read_json(store / "publish.json", {}).get("owner"))
+    run(["-C", R, "published"], clock, {**env, "CLAUDE_CODE_SESSION_ID": "s1"})
+    clock.tick()
+    run(["-C", R, "note", "P7", "after the publish"], clock, env)
+    rc, line = hook("prompt", {"session_id": "s1", "cwd": R})
+    has("prompt: S1 unpublished names the events", "1 event unpublished", line)
+    has("prompt: and the publish to make", "https://claude.ai/artifact/AbC123", line)
+    rc, line = hook("stop", {"session_id": "s1", "cwd": R})
+    ok("stop: S1 blocks the turn", "block", json.loads(line).get("decision") if line else None)
+    ok("stop: never when stop_hook_active", (0, ""), hook("stop", {"session_id": "s1", "stop_hook_active": True}))
+    hook("post-artifact", {"session_id": "s1", "cwd": R, "tool_input": {"file_path": str(out_page)},
+                           "tool_response": {"content": [{"type": "text", "text": "Published https://claude.ai/artifact/AbC123 (v4)"}]}})
+    meta = bd.page_meta(out_page)
+    ok("post-artifact: records the hash the page carries", meta["hash"], bd.read_json(store / "publish.json", {}).get("published_hash"))
+    ok("stop: silent once published", (0, ""), hook("stop", {"session_id": "s1", "cwd": R}))
+    hook("post-artifact", {"session_id": "s1", "tool_input": {"file_path": str(out_page), "url": "https://claude.ai/artifact/New42"}})
+    ok("post-artifact: the tool input's url is recorded (§7 fallback)", "https://claude.ai/artifact/New42",
+       bd.read_json(store / "publish.json", {}).get("url"))
+    hook("post-artifact", {"session_id": "s1", "tool_input": {"file_path": str(tmp / "other.html")}})
+    ok("post-artifact: another file is ignored", "https://claude.ai/artifact/New42", bd.read_json(store / "publish.json", {}).get("url"))
+    clock.tick()
+    run(["-C", R, "note", "P7", "more"], clock, env)
+    run(["-C", R, "published", "--unavailable"], clock, env)
+    rc, line = hook("stop", {"session_id": "s1", "cwd": R})
+    ok("S7: a missing Artifact tool turns the block into a warning", (False, True),
+       ("decision" in json.loads(line), "systemMessage" in json.loads(line)))
+    later = Clock(clock.now + datetime.timedelta(hours=3))
+    rc, out, _ = run(["check", "--hook", "prompt"], later, env, json.dumps({"session_id": "s1"}))
+    has("S3: silence while a phase runs", "no event for 3 h", out)
+    run(["-C", R, "phase", "set", "P7", "--eta", "2026-12-01 10:00:00"], clock, env)
+    rc, out, _ = run(["check", "--hook", "prompt"], later, env, json.dumps({"session_id": "s1"}))
+    has("S4: overdue ETA", "P7 overdue", out)
+    much_later = Clock(clock.now + datetime.timedelta(hours=9))
+    rc, out, _ = run(["-C", R, "check", "--json"], much_later, env)
+    codes = {s["code"] for s in json.loads(out)["signals"]}
+    ok("S5: a task running 8 h with no event of its own", True, "S5" in codes)
+    stale_session = Clock(clock.now + datetime.timedelta(hours=25))
+    rc, out, _ = run(["check", "--hook", "prompt"], stale_session, env, json.dumps({"session_id": "s1"}))
+    ok("a session idle for 24 h is detached", (0, ""), (rc, out))
+    ok("a hook never fails the session on bad input", 0, run(["check", "--hook", "stop"], clock, env, "{not json")[0])
+
+    # =============================================================================================
+    # Sync: ledgers with both line shapes, and GitHub through a fake gh
+    # =============================================================================================
+
+    ledger = tmp / "lane" / ".superpowers" / "sdd" / "p7" / "progress.md"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(f"# SDD ledger — plan: {plan}\nTask 2: dispatched (BASE abc)\n"
+                      "2026-12-01 09:40:00 Task 2: complete (review clean after 2 fix rounds)\nTask 9: complete\n", encoding="utf-8")
+    run(["-C", R, "phase", "set", "P7", "--ledger", str(ledger)], clock, env)
+    rc, out, _ = run(["-C", R, "check", "--json"], clock, env)
+    ok("S2: a registered ledger that moved is drift", True, "S2" in {s["code"] for s in json.loads(out)["signals"]})
+    fake = tmp / "bin"
+    fake.mkdir()
+    (fake / "gh").write_text("#!/bin/sh\ncat \"$GH_FIXTURE\"\n", encoding="utf-8")
+    (fake / "gh").chmod(0o755)
+    (tmp / "pr.json").write_text(json.dumps({"state": "MERGED", "mergedAt": "2026-12-01T09:00:00Z",
+                                             "mergeCommit": {"oid": "abcdef1234567890"},
+                                             "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}))
+    os.environ["PATH"] = f"{fake}{os.pathsep}{os.environ['PATH']}"
+    os.environ["GH_FIXTURE"] = str(tmp / "pr.json")
+    run(["-C", R, "phase", "add", "P8", "AOT"], clock, env)
+    run(["-C", R, "phase", "set", "P8", "--pr", "isoline#40"], clock, env)
+    run(["-C", R, "set", "--repos", "isoline=contour-terminal/isoline"], clock, env)
+    clock.tick()
+    rc, out, err = run(["-C", R, "sync"], clock, env)
+    has("sync: the ledger's dispatched line starts P7.2", "task.start P7.2", out)
+    has("sync: the dated complete line finishes it", "task.done P7.2", out)
+    has("sync: a gh merge lands the phase", "phase.land P8", out)
+    has("sync: a Task line the plan lacks is reported with file:line", f"{ledger}:4: Task 9 is not in P7's plan", err)
+    b = bd.derive(bd.fold(bd.read_log(store)), clock.now)
+    ok("sync: the done time is the line's own", (t("2026-12-01 09:40:00"), "ledger", 2),
+       (b.tasks["P7.2"].end.at, b.tasks["P7.2"].end.prov, b.tasks["P7.2"].fix_rounds))
+    ok("sync: the undated start is inferred from the file", "inferred", b.tasks["P7.2"].start.prov)
+    ok("sync: the land is at the merge time, local", t("2026-12-01 10:00:00"), b.phases["P8"].landed.at)
+    rc, out, _ = run(["-C", R, "sync"], clock, env)
+    has("sync is idempotent", "sync: 0 events", out)
+    with ledger.open("a", encoding="utf-8") as f:
+        f.write("2026-12-01 10:30:00 Task 3: dispatched\n")
+    rc, out, _ = run(["-C", R, "sync", "--ledgers"], clock, env)
+    has("sync reads only the new tail", "task.start P7.3", out)
+    has("... one event", "sync: 1 event\n", out)
+
+    # =============================================================================================
+    # Import: the acceptance fixture (design §11, §12)
+    # =============================================================================================
+
+    acc = tmp / "acceptance"
+    shutil.copytree(ACCEPTANCE, acc)
+    fixed = t("2026-12-01 16:00:00").timestamp()
+    for path in acc.rglob("*"):
+        os.utime(path, (fixed, fixed))
+    probe = tmp / "lockprobe.py"
+    probe.write_text("import fcntl, os, sys\nfd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\ntry:\n"
+                     "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('free')\nexcept OSError:\n"
+                     "    print('held')\n", encoding="utf-8")
+    os.environ.update(PROBE=str(probe), PROBE_PYTHON=sys.executable)
+    (fake / "gh").write_text(
+        "#!/bin/sh\n[ -n \"$LOCKFILE\" ] && \"$PROBE_PYTHON\" \"$PROBE\" \"$LOCKFILE\" >> \"$PROBE_LOG\"\ncase \"$1 $2\" in\n"
+        f"  \"pr list\") cat {acc}/gh/pr-list-isoline.json ;;\n"
+        f"  \"pr view\") cat {acc}/gh/pr-view-$3.json ;;\n  *) exit 1 ;;\nesac\n", encoding="utf-8")
+    # Two lanes are git worktrees, as on the real machine: P17a's names the branch PR isoline#12 came
+    # from; P7's holds the commit its "Task 6 DONE <sha>" report line names.
+    for lane, branch in (("isoline-p17a-api", "feature/c-api"), ("isoline-p07", "feature/code-memory-platform")):
+        git("init", "-q", "-b", branch, cwd=acc / "projects" / lane)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "lane",
+            cwd=acc / "projects" / lane, env={**os.environ, "GIT_AUTHOR_DATE": "2026-12-01T14:20:00",
+                                              "GIT_COMMITTER_DATE": "2026-12-01T14:30:06"})
+    p7_ledger = next((acc / "projects" / "isoline-p07").rglob("progress.md"))
+    p7_head = git("rev-parse", "--short=8", "HEAD", cwd=acc / "projects" / "isoline-p07")
+    p7_ledger.write_text(p7_ledger.read_text(encoding="utf-8").replace("e5bb7064", p7_head), encoding="utf-8")
+    os.utime(p7_ledger, (fixed, fixed))
+    irepo = tmp / "irepo"
+    irepo.mkdir()
+    git("init", "-q", cwd=irepo)
+    iclock = Clock(NOW)
+    ienv = {**env, "STATUS_BOARD_STATE": str(tmp / "istate")}
+    run(["-C", str(irepo), "init", "isoline", "--title", "Isoline, toward an engine at least as fast as Wasmtime", "--repo", "isoline"], iclock, ienv)
+    import_argv = ["-C", str(irepo), "import", "--plans", str(acc / "plans"), "--match", "isoline-*",
+                   "--discover", str(acc / "projects"), "--status", str(acc / "STATUS.md"),
+                   "--times", str(acc / "times.jsonl"), "--gh", "contour-terminal/isoline"]
+    istore = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=irepo)) / "status-board" / "isoline"
+    files_before = sorted(p.name for p in istore.iterdir())
+    rc, dry, err = run(import_argv + ["--dry-run"], iclock, ienv)
+    ok("import --dry-run writes nothing", (0, 1, files_before), (rc, bd.read_log(istore).seq, sorted(p.name for p in istore.iterdir())))
+    if os.name == "posix":
+        os.environ.update(LOCKFILE=str(istore / "events.lock"), PROBE_LOG=str(tmp / "probe-import.log"))
+    rc, report, err = run(import_argv, iclock, ienv)
+    os.environ.pop("LOCKFILE", None)
+    ok("import exits 0", (0, ""), (rc, err))
+    if os.name == "posix":
+        probes = (tmp / "probe-import.log").read_text(encoding="utf-8").split() if (tmp / "probe-import.log").exists() else []
+        ok("import asks gh outside the board lock", (True, {"free"}), (bool(probes), set(probes)))
+    ok("the dry run reports what the run appends", dry.splitlines()[0].split(" would")[0], report.splitlines()[0].split(" appended")[0])
+    b = bd.derive(bd.fold(bd.read_log(istore), "isoline"), NOW)
+    ok("P7 16/20", (16, 20), bd.counts(b, b.phases["P7"]))
+    ok("P7.19 blocked on P5", ("blocked", ["P5"]), (b.tasks["P7.19"].state, [bl.target for bl in b.live_on.get("P7.19", [])]))
+    ok("P19 ready", "ready", b.phases["P19"].state)
+    p19_12 = [bl for bl in b.all_blockers if bl.holder == "P19.12"]
+    ok("P19.12 unblocked by the P11 land at 12-01 10:49:20", [("P11", t("2026-12-01 10:49:20"))], [(bl.target, bl.cleared) for bl in p19_12])
+    ok("P1 landed, every task done with prov inferred", ("landed", 11, {"inferred"}),
+       (b.phases["P1"].state, sum(1 for r in b.phases["P1"].tasks if b.tasks[r].state == "done"),
+        {b.tasks[r].end.prov for r in b.phases["P1"].tasks}))
+    ok("P1 lands at the PR's merge time (gh)", (t("2026-11-26 03:50:55"), "gh"), (b.phases["P1"].landed.at, b.phases["P1"].landed.prov))
+    has("P5.20 → P5.17 in the id map", "P5.20 → P5.17", report)
+    ok("P12 blocked on P7 (STATUS.md row)", ("blocked", "P7"), (b.phases["P12"].state, b.phases["P12"].waits_on[0].target))
+    has("P15 skipped as superseded", "plan 2026-11-26-isoline-p15-hardening-release.md superseded by P15a, P15b? (skipped)", report)
+    ok("P14 kept, P17 split by its plan into P17a", (True, False, True), ("P14" in b.phases, "P17" in b.phases, "P17a" in b.phases))
+    gaps = [f"{g.ref} {g.text}" for g in b.gaps.values()]
+    ok("the could-not-infer list", [
+        "P15 plan 2026-11-26-isoline-p15-hardening-release.md superseded by P15a, P15b? (skipped)",
+        "P9 depends on \"migration session's out-of-process-everywhere work\" — kept as ext: (map it to a pr: target?)",
+        "P17a.10 blocker \"P8.F1\": P8 has no task F1 (kept as ext:)",
+        "None STATUS.md side-lane row \"Pace compile cache\" (landed): no time-log group names it; left out",
+        "None STATUS.md side-lane row \"OpenSSF Scorecard and CI resilience\" (landed): no time-log group names it; left out",
+    ], gaps)
+    # discovery keeps to --match: another run's ledgers (contour's) are counted once, never listed
+    has("discovery skips the ledgers of plans outside --match", "note: discover: skipped 2 ledgers whose plan does not match 'isoline-*'", report)
+    ok("... and lists none of them", [], [line for line in report.splitlines() if "no such phase" in line or "names no plan" in line])
+    # a merged PR lands only what it contains
+    ok("P5b: PR #28 (Task 1 by its commit) lands Task 1, not the phase", (None, (1, 29), "done"),
+       (b.phases["P5b"].landed, bd.counts(b, b.phases["P5b"]), b.tasks["P5b.1"].state))
+    ok("... and, started ahead of P5-P7, its unstarted tasks wait on them: P5b is blocked",
+       ("blocked", ["P5", "P6", "P7"], {"blocked"}),
+       (b.phases["P5b"].state, [bl.target for bl in b.live_on.get("P5b.2", [])],
+        {b.tasks[r].state for r in b.phases["P5b"].tasks if r != "P5b.1" and b.tasks[r].in_plan}))
+    has("... said so in the report", "note: P5b: PR isoline#28 lands Task 1, not the phase", report)
+    ok("... and is not P5b's landing PR, so sync never lands P5b on it", None, b.phases["P5b"].pr)
+    ok("P17a: Units A and B1 merged, 9 of 24 tasks, Task 10 blocked in progress", (None, (9, 24), "blocked", "blocked"),
+       (b.phases["P17a"].landed, bd.counts(b, b.phases["P17a"]), b.tasks["P17a.10"].state, b.phases["P17a"].state))
+    has("... PR #9 by its title's unit", "note: P17a: PR isoline#9 lands Unit A (Tasks 1–4), not the phase", report)
+    has("... PR #12 by the unit its ledger names", "note: P17a: PR isoline#12 lands Unit B1 (Tasks 5–9), not the phase", report)
+    # side lanes are side lanes: matched to their STATUS.md rows, reported apart from the phases
+    ok("VF and FIX are landed side lanes", [("side", "landed", "isoline#8"), ("side", "landed", "isoline#10")],
+       [(b.phases[p].group, b.phases[p].state, b.phases[p].land_pr) for p in ("VF", "FIX")])
+    side_at = report.splitlines().index("side lanes (3):")
+    ok("... listed after the phases", ["FIX", "VF", "X"],
+       sorted(line.split()[0] for n, line in enumerate(report.splitlines()) if line[:3] in ("FIX", "VF ", "X  ") and n > side_at))
+    # a roadmap row with no plan is no phase of zero tasks
+    has("P5c is roadmap-only in the report", "P5c  waiting no plan yet ", report)
+    # a begun task that waits does not make a phase ready: P6 has nothing left that can run
+    ok("P6 is blocked while Task 15 (part 1 done) and Tasks 16-17 wait on P5", ("blocked", "blocked", (14, 17)),
+       (b.phases["P6"].state, b.tasks["P6.15"].state, bd.counts(b, b.phases["P6"])))
+    ok("P7.6's report line (DONE <sha>, a git commit) never ends the task", ("running", None),
+       (b.tasks["P7.6"].state, b.tasks["P7.6"].end))
+    # a roadmap need holds only the part of a plan it applies to; activity wins over an inferred block
+    p21_held = [r for r in b.phases["P21"].tasks if b.tasks[r].in_plan and b.tasks[r].state == "blocked"]
+    ok("P21 runs its rebase step; Tasks 7-14 (P21a, master now) are free, 15-21 (P21b) wait on P4-P8, P12",
+       ("running", "ready", [f"P21.{n}" for n in range(15, 22)], ["P5", "P6", "P7", "P8", "P12"]),
+       (b.phases["P21"].state, b.tasks["P21.7"].state, p21_held, [bl.target for bl in b.live_on.get("P21.15", [])]))  # P4 has landed
+    ok("... the rebase is the step it is doing", "running", b.tasks["P21.step-rebase-onto-master"].state)
+    p20_held = [r for r in b.phases["P20"].tasks if b.tasks[r].in_plan and b.tasks[r].state == "blocked"]
+    ok("P20's plan holds the roadmap rows P20a and P20b: one phase, Tasks 20-27 (23b too) wait, Task 7 is next",
+       (False, False, "ready", "ready", ["P20.20", "P20.21", "P20.22", "P20.23", "P20.23b", "P20.24", "P20.25", "P20.26", "P20.27"]),
+       ("P20a" in b.phases, "P20b" in b.phases, b.phases["P20"].state, b.tasks["P20.7"].state, p20_held))
+    ok("... P20b's needs, not P20a's PR timing (P4-P8 for the PR only)", ["P5", "P6", "P7", "P8", "P5b", "P12"],
+       b.phases["P20"].needs)
+    # letter-suffixed log and ledger tasks are parts of their plan task; P5's final review runs Task 20
+    ok("P5.2 spans its parts 2a and 2b", ("done", t("2026-11-27 04:10:12"), t("2026-11-27 12:09:16")),
+       (b.tasks["P5.2"].state, b.tasks["P5.2"].start.at, b.tasks["P5.2"].end.at))
+    has("... in the id map", "P5.9 → P5.2 (part 2b)", report)
+    ok("P5 20/21, running its final task", ((20, 21), "running", "running"),
+       (bd.counts(b, b.phases["P5"]), b.tasks["P5.20"].state, b.phases["P5"].state))
+    ok("decisions from STATUS.md, rulings, ledgers and cross-plan notes", True, len(b.decisions) > 40)
+    ok("follow-ups from STATUS.md", 4, len(b.followups))
+    count = bd.read_log(istore).seq
+    rc, again, _ = run(import_argv, iclock, ienv)
+    has("a second import appends 0 events", "import: 0 events appended", again)
+    ok("... and the store did not grow", count, bd.read_log(istore).seq)
+    ok("the 1.x STATUS.md and time log are archived beside the store", [True, True],
+       [(istore / "archive" / name).is_file() for name in ("STATUS.md", "times.jsonl")])
+    ok("P7.10's done time is an estimate before", "estimate", b.tasks["P7.10"].end.prov)
+    with p7_ledger.open("a", encoding="utf-8") as f:
+        f.write("2026-11-29 12:30:00 Task 10: complete (stamped by the acceptance test)\n")
+    rc, third, _ = run(import_argv, iclock, ienv)
+    has("a new ledger done line appends exactly 1 event", "import: 1 event appended", third)
+    has("... and upgrades 1 estimate", "upgraded estimates: 1", third)
+    b = bd.derive(bd.fold(bd.read_log(istore), "isoline"), NOW)
+    ok("P7.10 now carries the ledger's time", (t("2026-11-29 12:30:00"), "ledger"), (b.tasks["P7.10"].end.at, b.tasks["P7.10"].end.prov))
+    rc, out, _ = run(["-C", str(irepo), "import", "--ack", "1"], iclock, ienv)
+    b = bd.derive(bd.fold(bd.read_log(istore), "isoline"), NOW)
+    ok("import --ack dismisses a gap", (0, True), (rc, b.gaps["1"].acked))
+    rc, out, _ = run(["-C", str(irepo), "check", "--json"], iclock, ienv)
+    ok("an import records the ledgers it read: no drift after it", False, "S2" in {s["code"] for s in json.loads(out)["signals"]})
+
+    # sync and import read a ledger through one interpreter: the same lines, the same task events
+    lane_ledger = tmp / "lane" / ".superpowers" / "sdd" / "p5" / "progress.md"
+    lane_ledger.parent.mkdir(parents=True)
+    lane_ledger.write_text("\n".join([
+        "# SDD ledger — plan: ~/plans/2026-11-26-isoline-p05-x.md",
+        "2026-11-27 04:10:12 Task 2a: dispatched",
+        "2026-11-27 05:04:23 Task 2a: complete (review clean)",
+        "2026-11-27 11:24:20 Task 2b: dispatched",
+        "2026-11-27 12:03:19 Task 2b: implementer DONE a1d8310",
+        "2026-11-27 12:09:16 Task 2b: complete (review clean after 1 fix round)",
+        "2026-11-27 13:00:00 Task 9: complete",
+        "2026-12-01 00:37:28 Whole-branch final review dispatched early",
+    ]) + "\n", encoding="utf-8")
+    shared = board_of([("phase.add", "P5", {"name": "Compiler"}, "2026-11-27 00:00:00"),
+                       ("plan.import", "P5", {"path": "p5.md", "tasks": [["1", "a"], ["2", "b"], ["3", "c"]]},
+                        "2026-11-27 00:00:00")])
+    numbered = list(enumerate(lane_ledger.read_text(encoding="utf-8").splitlines(), 1))
+    synced, unread = bd.ledger_events(shared, shared.phases["P5"], lane_ledger, numbered[1:], NOW, NOW,
+                                      "sync:ledger", "p5.md")
+    imp = importer.Importer(bd.Context(tmp, tmp, NOW, None, False, None, "migrate", {}, print, print),
+                            log_of([("phase.add", "P5", {"name": "Compiler"}, "2026-11-27 00:00:00"),
+                                    ("plan.import", "P5", {"path": "p5.md", "tasks": [["1", "a"], ["2", "b"], ["3", "c"]]},
+                                     "2026-11-27 00:00:00")]), None)
+    imp.import_ledger("P5", lane_ledger)
+
+    def task_events(events: list[dict]) -> list[tuple]:
+        return sorted((e["type"], e["ref"], e["at"], e["src"]) for e in events if e["type"].startswith("task.")
+                      and not e["src"].endswith(":start"))
+    ok("sync and import read the same ledger lines alike", task_events(imp.events), task_events(synced))
+    ok("... a part maps to its plan task, the last part ends it, the final review runs the last task",
+       [("task.done", "P5.2", "2026-11-27 12:09:16"), ("task.report", "P5.2", "2026-11-27 12:03:19"),
+        ("task.start", "P5.2", "2026-11-27 04:10:12"), ("task.start", "P5.2", "2026-11-27 11:24:20"),
+        ("task.start", "P5.3", "2026-12-01 00:37:28")],
+       [e[:3] for e in task_events(synced)])
+    ok("... and both name the task the plan lacks", (True, True),
+       (any("Task 9 is not in P5's plan" in u for u in unread), any("no task 9" in text for _, text in imp.gaps)))
+    fresh = board_of([("phase.add", "P5", {"name": "Compiler"}, "2026-11-27 00:00:00"),
+                      ("plan.import", "P5", {"path": "p5.md", "tasks": [["1", "a"], ["2", "b"], ["3", "c"]]},
+                       "2026-11-27 00:00:00")])
+    tail, _ = bd.ledger_events(fresh, fresh.phases["P5"], lane_ledger, numbered[1:], NOW, NOW, "sync:ledger", "p5.md", 3)
+    ok("sync of a tail reads the whole ledger: 2a's complete (line 3) is no end of Task 2",
+       [("task.start", "P5.2"), ("task.report", "P5.2"), ("task.done", "P5.2"), ("task.start", "P5.3")],
+       [(e["type"], e["ref"]) for e in tail if not e["src"].endswith(":start")])
+
+    partial_ledger = lane_ledger.with_name("partial.md")
+    partial_ledger.write_text("# SDD ledger — plan: p5.md\n2026-11-27 04:10:12 Task 1: dispatched\n2026-11-27 05:00:00 Task 1: complete", encoding="utf-8")
+    imp = importer.Importer(bd.Context(tmp, tmp, NOW, None, False, None, "migrate", {}, print, print),
+                            log_of([("phase.add", "P5", {"name": "Compiler"}, "2026-11-27 00:00:00"),
+                                    ("plan.import", "P5", {"path": "p5.md", "tasks": [["1", "a"], ["2", "b"]]},
+                                     "2026-11-27 00:00:00")]), None)
+    imp.import_ledger("P5", partial_ledger)
+    ok("import ignores a partial last ledger line (still being written)", ([("task.start", "P5.1")], []),
+       ([(e["type"], e["ref"]) for e in imp.events if e["type"].startswith("task.")], imp.gaps))
+
+    # A gh query the dry pass before the lock did not make is unknown, not a failure: no gap, a note.
+    started_p5 = log_of([("phase.add", "P5", {"name": "Compiler"}, "2026-11-27 00:00:00"),
+                         ("plan.import", "P5", {"path": "p5.md", "tasks": [["1", "a"], ["2", "b"], ["3", "c"]]}, "2026-11-27 00:00:00"),
+                         ("task.start", "P5.1", {}, "2026-11-27 01:00:00")])
+    merged_pr = {"number": 5, "title": "P5: compiler", "headRefName": "p5", "createdAt": "2026-11-27T00:00:00Z",
+                 "mergedAt": "2026-11-28T00:00:00Z", "mergeCommit": {"oid": "abcdef1234567"}, "state": "MERGED"}
+    for label, answer in (("pr list", lambda argv: importer.NOT_ASKED),
+                          ("pr view", lambda argv: [merged_pr] if argv[:2] == ["pr", "list"] else importer.NOT_ASKED)):
+        imp = importer.Importer(bd.Context(tmp, tmp, NOW, None, False, None, "migrate", {}, print, print), started_p5,
+                                types.SimpleNamespace(gh="contour-terminal/isoline"), answer)
+        imp.import_gh()
+        ok(f"import: a {label} the first pass did not make is no gap, but a note", ([], True),
+           (imp.gaps, any("next import" in n for n in imp.notes)))
+
+    # The phase's own landing PR lands it when it merged, even with tasks (a release, the vendoring) closed
+    # after the merge on a release branch; the STATUS.md row's undated "landed" is no second landing.
+    status_p13 = tmp / "STATUS-p13.md"
+    status_p13.write_text("**Last updated:** 2026-12-01 17:00:00\n\n| Phase | Tasks done | State | Where it is |\n"
+                          "|---|---|---|---|\n| P13 core-cpp prerequisites | 23/23 | landed | PR #105 merged at `4c3da5a`; "
+                          "v0.24.0 released |\n", encoding="utf-8")
+    p13_rows = [("phase.add", "P13", {"name": "core-cpp prerequisites", "repo": "core-cpp"}, "2026-11-26 07:00:00"),
+                ("plan.import", "P13", {"path": "p13.md", "tasks": [[str(n), f"t{n}"] for n in range(23)]}, "2026-11-26 07:00:00")]
+    p13_rows += [("task.done", f"P13.{n}", {"start_too": True}, f"2026-11-27 {10 + n // 2:02d}:{n % 2 * 30:02d}:00") for n in range(20)]
+    p13_rows += [("task.done", f"P13.{n}", {"start_too": True}, f"2026-11-28 0{n - 19}:00:00") for n in range(20, 23)]
+    pr105 = {"number": 105, "title": "core-cpp prerequisites: fs, resolver, HTTP/1.1, TLS trust stores", "headRefName": "p13",
+             "createdAt": "2026-11-26T08:00:00Z", "mergedAt": "2026-11-27T22:33:00Z", "mergeCommit": {"oid": "4c3da5a0000"},
+             "state": "MERGED"}
+    imp = importer.Importer(bd.Context(tmp, tmp, NOW, None, False, None, "migrate", {}, print, print), log_of(p13_rows),
+                            types.SimpleNamespace(gh="contour-terminal/core-cpp", status=str(status_p13)),
+                            lambda argv: [pr105] if argv[:2] == ["pr", "list"] else
+                            {"body": "Lands Tasks 10, 11, 14, 15, 16, 18, 18a and 19.", "commits": []})
+    imp.import_status()
+    imp.import_gh()
+    imp.status_landings()
+    ok("P13: its own landing PR (core-cpp#105) lands it at its mergedAt, once, and no STATUS.md '≈ today' landing",
+       [("2026-11-27 23:33:00", "gh", "core-cpp#105")],
+       [(e["at"], e.get("prov"), e["data"].get("pr")) for e in imp.events if e["type"] == "phase.land"])
+    imp = importer.Importer(bd.Context(tmp, tmp, NOW, None, False, None, "migrate", {}, print, print),
+                            log_of(p13_rows + [("phase.set", "P13", {"pr": "core-cpp#90"}, "2026-11-26 08:00:00")]),
+                            types.SimpleNamespace(gh="contour-terminal/core-cpp", status=str(status_p13)),
+                            lambda argv: [pr105] if argv[:2] == ["pr", "list"] else {"body": "", "commits": []})
+    imp.import_status()
+    imp.import_gh()
+    imp.status_landings()
+    ok("... also when phase.pr holds an earlier PR from another branch", [("2026-11-27 23:33:00", "gh", "core-cpp#105")],
+       [(e["at"], e.get("prov"), e["data"].get("pr")) for e in imp.events if e["type"] == "phase.land"])
+
+    # lanes.toml
+    lanes = importer.parse_toml('[P13]\nrepo = "core-cpp"  # gh key\nbranch = "feature/x"\nledgers = ["a", "b"]\n[P5]\nlanding_pr = "isoline#32"\n')
+    ok("lanes.toml subset", {"P13": {"repo": "core-cpp", "branch": "feature/x", "ledgers": ["a", "b"]}, "P5": {"landing_pr": "isoline#32"}}, lanes)
+
+    # =============================================================================================
+    # The page, rendered from the migrated fixture
+    # =============================================================================================
+
+    html_text = page.render(bd.fold(bd.read_log(istore), "isoline"), NOW)
+    size = len(html_text.encode())
+    ok(f"page size {size // 1024} KB is within the {PAGE_BUDGET // 1024} KB budget", True, size <= PAGE_BUDGET)
+    parser = check_page(html_text, "fixture page", bd.read_log(istore).hash, ("p7", "p7-t6", "p19", "p1", "decisions", "followups", "gaps"))
+    has("P19's row says what unblocked it", "T12 unblocked by P11 merge · 10:49", html_text)
+    has("P7.19's row says its clock stopped", "(clock stopped)", html_text)
+    p5b_html = phase_html(html_text, "P5b")
+    ok("a blocked phase's unstarted tasks are a count and the next task's title, no task rows", (True, 0, 0),
+       ("to go · next: " in p5b_html, p5b_html.count('<span class="tnote">'), len(re.findall(r'<li id="p5b-t', p5b_html))))
+    ok("P1 landed: its row holds totals, no task list", (True, False),
+       ("Tasks</dt><dd>11/11" in phase_html(html_text, "P1"), 'class="tasks"' in phase_html(html_text, "P1")))
+    golden = ACCEPTANCE / "rows.golden"
+    rows_text = "\n".join(parser.rows) + "\n"
+    if os.environ.get("STATUS_BOARD_UPDATE_GOLDEN"):
+        golden.write_text(rows_text, encoding="utf-8")
+    ok("the collapsed rows match the golden snapshot", golden.read_text(encoding="utf-8") if golden.exists() else None, rows_text)
+    (tmp / "page.html").write_text(html_text, encoding="utf-8")
+    if os.environ.get("STATUS_BOARD_KEEP_PAGE"):
+        shutil.copy(tmp / "page.html", os.environ["STATUS_BOARD_KEEP_PAGE"])
+
+    # =============================================================================================
+    # Review round 1 (PR #25): each case below failed before its fix
+    # =============================================================================================
+
+    # A ledger line appended while the import runs is synced after it: the import records what it read.
+    real_read_ledger = bd.read_ledger
+    p7_first = p7_ledger.read_text(encoding="utf-8").splitlines()[0].strip()
+    appended: list[bool] = []
+
+    def import_holds_lock() -> bool:
+        if os.name != "posix":
+            return True
+        import fcntl  # noqa: PLC0415
+        fd = os.open(istore / "events.lock", os.O_RDWR)
         try:
-            tl.commit_dates(["-p"], worktree)
-            refused = None
-        except tl.Refused as refusal:
-            refused = str(refusal)
-        ok("a revision that git would read as an option is refused", "'-p' is not a commit", refused)
-        time_script("step-done", "1.1", "build", "--note", "green", cwd=worktree)
-        time_script("done", "1.1", "--fix-rounds", "0", cwd=worktree)
-        r = page_script(cwd=worktree)
-        status = (worktree / "STATUS.md").read_text(encoding="utf-8")
-        ok("the render rebuilds the worktree's section from its own log", (0, True, True),
-           (r.returncode, "; 1 timed task;" in r.stdout, "| 1.1 | Reader | " in status))
-        has("... with the step's first and last commit", f"| {first} | {last} |", status)
-        ok("... after the board's own text, which stays as it was",
-           True, status.startswith((FIXTURES / "blocked.md").read_text(encoding="utf-8")))
-        written = (worktree / "STATUS.md").read_bytes()
-        page_script(cwd=worktree)
-        ok("with nothing running, a second render leaves the file as it was",
-           written, (worktree / "STATUS.md").read_bytes())
-        ok("git sees nothing the time log wrote", "", run("git", "status", "--porcelain", cwd=worktree).stdout)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
 
-        none_yet = "(none yet; the first publish creates it)"
-        ok("no URL remembered yet", none_yet, page_script("--url", cwd=worktree).stdout.strip())
-        page_script("--remember-url", "https://claude.ai/artifact/wt", cwd=worktree)
-        ok("a worktree remembers its URL", "https://claude.ai/artifact/wt",
-           page_script("--url", cwd=worktree).stdout.strip())
-        ok("... which the main tree does not see", none_yet, page_script("--url", cwd=repo).stdout.strip())
-        ok("... nor git config, which every worktree shares", "",
-           run("git", "config", "--get-regexp", "status-board", cwd=repo).stdout)
+    def read_then_append(order, lines):
+        if not appended and lines and lines[0][1].strip() == p7_first and import_holds_lock():
+            appended.append(True)
+            with p7_ledger.open("a", encoding="utf-8") as f:
+                f.write("2026-12-01 16:30:00 Mid-import probe: dispatched (appended during the import)\n")
+        return real_read_ledger(order, lines)
 
-        run("git", "config", "--local", "status-board.url", "https://claude.ai/artifact/legacy", cwd=repo)
-        ok("the URL from before per-worktree boards belongs to the main tree",
-           ("https://claude.ai/artifact/legacy", "https://claude.ai/artifact/wt"),
-           (page_script("--url", cwd=repo / "sub").stdout.strip(),
-            page_script("--url", cwd=worktree).stdout.strip()))
-        page_script("--remember-url", "https://claude.ai/artifact/main", cwd=repo)
-        ok("remembering a URL in the main tree retires the old key",
-           ("https://claude.ai/artifact/main", ""),
-           (page_script("--url", cwd=repo).stdout.strip(),
-            run("git", "config", "--get-regexp", "status-board", cwd=repo).stdout))
-        r = run(sys.executable, "-c",
-                "import runpy, sys; sys.modules['markdown'] = None; "
-                "sys.argv = ['status_page.py', '--url']; "
-                f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')", cwd=repo)
-        ok("--url needs no markdown package", (0, "https://claude.ai/artifact/main"),
-           (r.returncode, r.stdout.strip()))
-        r = page_script("--remember-url", "not a url", cwd=repo)
-        ok("a URL with whitespace is refused", (1, "https://claude.ai/artifact/main"),
-           (r.returncode, page_script("--url", cwd=repo).stdout.strip()))
+    bd.read_ledger = read_then_append
+    try:
+        run(import_argv, iclock, ienv)
+    finally:
+        bd.read_ledger = real_read_ledger
+    rc, out, _ = run(["-C", str(irepo), "sync", "--ledgers"], iclock, ienv)
+    ok("a ledger line appended during an import is synced after it", (True, True), (bool(appended), "task.start P7.step-mid-import-probe" in out))
 
-        r = page_script("--output", str(repo / "page.html"), cwd=repo)
-        has("an --output in the working tree is warned", "could be committed", r.stderr)
+    rclock = Clock(t("2026-12-01 09:00:00"))
+    rstate = tmp / "rstate"
+    renv = {**env, "STATUS_BOARD_STATE": str(rstate)}
 
-        r = page_script("--source", str(repo / "STATUS.md"), "--standalone",
-                        "--output", str(tmp / "standalone.html"), cwd=tmp)
-        ok("--standalone from the command line", True,
-           (tmp / "standalone.html").read_text(encoding="utf-8").startswith("<!doctype html>"))
+    def fresh(name: str) -> Path:
+        d = tmp / "review" / name
+        run(["--board", str(d), "init", name, "--title", name], rclock, renv)
+        run(["--board", str(d), "phase", "add", "P1", "One"], rclock, renv)
+        return d
 
-        if run("git", "rev-parse", "--git-dir", cwd=loose).returncode == 0:
-            skipped.append("temp-dir fallback (the temp directory is inside a git repository)")
-        else:
-            shutil.copy(FIXTURES / "blocked.md", loose / "STATUS.md")
-            r = page_script("--source", str(loose / "STATUS.md"), cwd=loose)
-            m = re.match(r"wrote (.+?) \(", r.stdout)
-            written = Path(m.group(1)) if m else None
-            ok("outside git with --source: the page goes to the temp directory",
-               Path(tempfile.gettempdir()).resolve(), written.parent.resolve() if written else None)
-            if written is not None and written.is_file():
-                written.unlink()
-            r = time_script("start", "1", "x", cwd=loose)
-            ok("time_log.py outside git without --log: refused",
-               (1, "error: not inside a git working tree; pass --log"), (r.returncode, r.stderr.strip()))
+    def rhook(mode: str, payload: dict) -> str:
+        _, out, _ = run(["check", "--hook", mode], rclock, renv, json.dumps(payload))
+        return out.strip()
+
+    def attached() -> dict:
+        return bd.read_json(rstate / "sessions.json", {})
+
+    # 1. Only a command that runs board.py itself attaches; only the page's owner is blocked at Stop.
+    r1 = fresh("r1")
+    board_py = HERE / "board.py"
+    for n, command in enumerate((f"grep -n board.py {r1}", f"cat {board_py}", "git log --oneline -- board.py",
+                                 f"echo 'python3 board.py --board {r1} note P1 x'", f"vim {board_py}")):
+        rhook("post-bash", {"session_id": f"mention-{n}", "cwd": R, "tool_input": {"command": command}})
+    ok("post-bash: a command that only mentions board.py attaches nothing", [], sorted(attached()))
+    rhook("post-bash", {"session_id": "ctl", "cwd": "/", "tool_input": {
+        "command": f"unset A B; STATUS_BOARD={r1} python3 {board_py} render --out {tmp / 'review' / 'r1.html'}"}})
+    rhook("post-bash", {"session_id": "rev", "cwd": "/", "tool_input": {"command": f"cd /tmp && {board_py} --board {r1} status"}})
+    ok("post-bash: python3 board.py … and board.py … attach", ["ctl", "rev"], sorted(attached()))
+    # SKILL.md's documented form, copied literally: B=… once, then $B for every command.
+    skill_b = 'B="python3 ${CLAUDE_PLUGIN_ROOT}/skills/status-board/board.py"   # every command below is $B …'
+    has("SKILL.md still documents the $B form this case copies", skill_b, (HERE / "SKILL.md").read_text(encoding="utf-8"))
+    for session, command in (
+            ("doc-b", f"{skill_b}\n$B --board {r1} status"),
+            ("doc-braced", f"{skill_b}\n${{B}} --board {r1} note P1 x"),
+            ("doc-export", f"export B=\"python3 {board_py}\"; $B --board {r1} status"),
+            ("continued", f"python3 {board_py} \\\n    --board {r1} \\\n    status"),
+            ("prefixed", f"env STATUS_BOARD={r1} time python3 -u {board_py} status"),
+            ("niced", f"nice -n 19 env -u X STATUS_BOARD={r1} python3 -I -X dev {board_py} status")):
+        rhook("post-bash", {"session_id": session, "cwd": "/", "tool_input": {"command": command}})
+        ok(f"post-bash attaches the documented and prefixed forms: {session}", str(r1), attached().get(session, {}).get("board_dir"))
+    rhook("post-bash", {"session_id": "exported", "cwd": "/", "tool_input": {
+        "command": f"{skill_b}\nexport STATUS_BOARD_BY=lane STATUS_BOARD={r1}; $B note P1 x"}})
+    ok("export A=… B=…; $B … carries both variables (the board, and the lane)", (str(r1), "lane"),
+       (attached().get("exported", {}).get("board_dir"), attached().get("exported", {}).get("by")))
+    for session, command in (
+            ("heredoc", f"{skill_b}\ncat > /tmp/n.txt <<'EOF'\nit's a heredoc\nEOF\n$B --board {r1} status"),
+            ("unclosed", f"{skill_b}\necho it's\n$B --board {r1} status"),
+            ("timeout", f"{skill_b}\ntimeout -k 5 600 $B --board {r1} status"),
+            ("if", f"{skill_b}\nif $B --board {r1} check; then echo ok; fi"),
+            ("do", f"{skill_b}\nfor n in 1 2; do $B --board {r1} note P1 $n; done"),
+            ("herestring", f"{skill_b}\nread x <<< hi\n$B --board {r1} status"),
+            ("arithmetic", f"{skill_b}\necho $((1<<4))\n$B --board {r1} status")):
+        rhook("post-bash", {"session_id": session, "cwd": "/", "tool_input": {"command": command}})
+        ok(f"post-bash attaches through a statement that does not lex, and after timeout/if/do: {session}",
+           str(r1), attached().get(session, {}).get("board_dir"))
+    for session, command in (("unset-b", f"$B --board {r1} status # board.py"),
+                             ("module", f"python3 -m board.py --board {r1} status"),
+                             ("comment", f"ls  # python3 {board_py} --board {r1} status")):
+        rhook("post-bash", {"session_id": session, "cwd": "/", "tool_input": {"command": command}})
+        ok(f"post-bash: no board.py program, no attach: {session}", False, session in attached())
+    run(["--board", str(r1), "render", "--out", str(tmp / "review" / "r1.html")], rclock, renv)
+    rhook("post-artifact", {"session_id": "ctl", "cwd": "/", "tool_input": {"file_path": str(tmp / "review" / "r1.html")}})
+    rhook("post-bash", {"session_id": "rev", "cwd": "/", "tool_input": {"command": f"{board_py} --board {r1} render"}})
+    rclock.tick()
+    run(["--board", str(r1), "note", "P1", "unpublished"], rclock, renv)
+    rhook("post-bash", {"session_id": "lane1", "cwd": "/", "tool_input": {
+        "command": f"STATUS_BOARD_BY=lane python3 {board_py} --board {r1} note P1 from a lane"}})
+    owner_stop = rhook("stop", {"session_id": "ctl", "cwd": "/"})
+    other_stop = rhook("stop", {"session_id": "rev", "cwd": "/"})
+    lane_stop = rhook("stop", {"session_id": "lane1", "cwd": "/"})
+    ok("stop: the session that published the page is blocked while it is stale (a later render elsewhere owns nothing)", "block",
+       json.loads(owner_stop).get("decision") if owner_stop else None)
+    ok("stop: any other attached session, a lane's too, hears nothing", ("", ""), (other_stop, lane_stop))
+    ok("prompt: only the owner is nagged", (True, ""),
+       (bool(rhook("prompt", {"session_id": "ctl"})), rhook("prompt", {"session_id": "rev"})))
+
+    # A page with no owner (a controller restarted under a new session id) reminds the most recently
+    # attached non-lane session, warning, never blocking, until it publishes; lanes and older ones hear nothing.
+    rn = fresh("rn")
+    page_n = tmp / "review" / "rn.html"
+    run(["--board", str(rn), "render", "--out", str(page_n)], rclock, renv)
+    for session, prefix in (("old-ctl", ""), ("new-ctl", ""), ("lane-n", "STATUS_BOARD_BY=lane ")):
+        rclock.tick()
+        rhook("post-bash", {"session_id": session, "cwd": "/", "tool_input": {
+            "command": f"{prefix}python3 {board_py} --board {rn} note P1 from {session}"}})
+    rclock.tick()
+    run(["--board", str(rn), "note", "P1", "unpublished"], rclock, renv)
+    stops = {k: rhook("stop", {"session_id": k, "cwd": "/"}) for k in ("old-ctl", "new-ctl", "lane-n")}
+    ok("no owner: the latest non-lane session is warned at Stop, not blocked; lanes and older sessions hear nothing",
+       ("", True, False, ""), (stops["old-ctl"], "systemMessage" in json.loads(stops["new-ctl"] or "{}"),
+                               "decision" in json.loads(stops["new-ctl"] or "{}"), stops["lane-n"]))
+    ok("no owner: ... and gets the prompt line", (True, ""),
+       (bool(rhook("prompt", {"session_id": "new-ctl"})), rhook("prompt", {"session_id": "lane-n"})))
+    rhook("post-artifact", {"session_id": "new-ctl", "cwd": "/", "tool_input": {"file_path": str(page_n)}})
+    rclock.tick()
+    run(["--board", str(rn), "note", "P1", "after its publish"], rclock, renv)
+    ok("no owner: once it publishes it owns the page, and a stale page blocks it", "block",
+       json.loads(rhook("stop", {"session_id": "new-ctl", "cwd": "/"}) or "{}").get("decision"))
+
+    # 3. Crash-safe append: a torn last line is repaired under the lock, and short writes loop.
+    r3 = fresh("r3")
+    with (r3 / "events.jsonl").open("a", encoding="utf-8") as f:
+        f.write('{"seq": 3, "at": "2026-12-01 09:0')
+    rclock.tick()
+    torn = (r3 / "events.jsonl").read_bytes()
+    oversized = bd.envelope("note", "P1", {"text": "x" * bd.LINE_LIMIT}, rclock.now)
+    with bd.locked(r3):
+        try:
+            bd.append(r3, bd.read_log(r3), [oversized])
+            refused = False
+        except bd.Refused:
+            refused = True
+    ok("an oversized append is refused before the torn tail is cut: the store is untouched", (True, torn),
+       (refused, (r3 / "events.jsonl").read_bytes()))
+    rc, _, err = run(["--board", str(r3), "note", "P1", "after a crash"], rclock, renv)
+    log = bd.read_log(r3)
+    ok("a torn last line is cut before the next append", (0, [], [1, 2, 3, 4]), (rc, log.problems, [e["seq"] for e in log.events]))
+    ok("... and the bytes it lost are recorded as a gap", True,
+       any(e["type"] == "import.unresolved" and "torn" in e["data"]["text"] and "2026-12-01 09:0" in e["data"]["text"] for e in log.events))
+    real_write = bd.os.write
+    bd.os.write = lambda fd, data: real_write(fd, bytes(data[:7]))
+    try:
+        rclock.tick()
+        rc, _, err = run(["--board", str(r3), "note", "P1", "written seven bytes at a time"], rclock, renv)
+    finally:
+        bd.os.write = real_write
+    ok("a short os.write is looped until the line is whole", (0, 5, []), (rc, bd.read_log(r3).seq, bd.read_log(r3).problems))
+
+    # 5. Publishing: PreToolUse snapshots the page; PostToolUse commits that snapshot, not the file now.
+    r5 = fresh("r5")
+    page5 = tmp / "review" / "r5.html"
+    run(["--board", str(r5), "render", "--out", str(page5)], rclock, renv)
+    rhook("post-bash", {"session_id": "ctl5", "cwd": "/", "tool_input": {"command": f"python3 {board_py} --board {r5} render"}})
+    published_hash = bd.page_meta(page5)["hash"]
+    rhook("pre-artifact", {"session_id": "ctl5", "tool_use_id": "tu-5", "tool_input": {"file_path": str(page5)}})
+    rclock.tick()
+    run(["--board", str(r5), "note", "P1", "written while the Artifact call ran"], rclock, renv)
+    ok("the page moved on while the call ran", True, bd.page_meta(page5)["hash"] != published_hash)
+    rhook("post-artifact", {"session_id": "ctl5", "tool_use_id": "tu-5", "tool_input": {
+        "file_path": str(page5), "url": "https://claude.ai/artifact/Snap5"}})
+    ok("post-artifact records the hash the pre-hook saw", published_hash, bd.read_json(r5 / "publish.json", {}).get("published_hash"))
+    rc, out, _ = run(["--board", str(r5), "check", "--json"], rclock, renv)
+    ok("... so the newer event still reads as unpublished", True, "S1" in {s["code"] for s in json.loads(out)["signals"]})
+
+    # 6. Ruling 2 covers every writing command.
+    r6 = fresh("r6")
+    lane_env = {**renv, "STATUS_BOARD_BY": "lane"}
+    for name, argv in (("undo", ["undo", "2", "x"]), ("published --unavailable", ["published", "--unavailable"]),
+                       ("sync", ["sync", "--ledgers"]), ("render --out", ["render", "--out", str(tmp / "review" / "lane.html")])):
+        rc, _, err = run(["--board", str(r6)] + argv, rclock, lane_env)
+        ok(f"a lane session may not {name}", (1, True), (rc, "may only note and block" in err))
+    ok("... and nothing was written", (2, False), (bd.read_log(r6).seq, (r6 / "publish.json").exists()))
+
+    # 8. The lock: gh is asked outside it; hooks never wait for it.
+    if os.name == "posix":
+        r8 = fresh("r8")
+        run(["--board", str(r8), "phase", "set", "P1", "--pr", "isoline#40"], rclock, renv)
+        run(["--board", str(r8), "set", "--repos", "isoline=contour-terminal/isoline"], rclock, renv)
+        (fake / "gh").write_text("#!/bin/sh\n[ -n \"$LOCKFILE\" ] && \"$PROBE_PYTHON\" \"$PROBE\" \"$LOCKFILE\" >> \"$PROBE_LOG\"\n"
+                                 "cat \"$GH_FIXTURE\"\n", encoding="utf-8")
+        os.environ.update(LOCKFILE=str(r8 / "events.lock"), PROBE_LOG=str(tmp / "probe-sync.log"), GH_FIXTURE=str(tmp / "pr.json"))
+        rc, out, _ = run(["--board", str(r8), "sync", "--gh"], rclock, renv)
+        os.environ.pop("LOCKFILE", None)
+        probes = (tmp / "probe-sync.log").read_text(encoding="utf-8").split() if (tmp / "probe-sync.log").exists() else []
+        ok("sync asks gh outside the board lock, then lands under it", ({"free"}, True), (set(probes), "phase.land P1" in out))
+        import fcntl  # noqa: PLC0415
+        run(["--board", str(r8), "render", "--out", str(tmp / "review" / "r8.html")], rclock, renv)
+        rhook("post-bash", {"session_id": "ctl8", "cwd": "/", "tool_input": {"command": f"python3 {board_py} --board {r8} render"}})
+        before = (r8 / "publish.json").read_text(encoding="utf-8")
+        held = os.open(r8 / "events.lock", os.O_RDWR)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        payload = json.dumps({"session_id": "ctl8", "tool_use_id": "tu-8", "tool_input": {
+            "file_path": str(tmp / "review" / "r8.html"), "url": "https://claude.ai/artifact/Busy8"}})
+        outs = []
+        try:
+            for _ in range(2):
+                try:
+                    proc = subprocess.run([sys.executable, str(board_py), "check", "--hook", "post-artifact"], input=payload,
+                                          capture_output=True, text=True, timeout=10, env={**os.environ, **renv})
+                    outs.append((proc.returncode, proc.stdout.strip()))
+                except subprocess.TimeoutExpired:
+                    outs.append(("timeout", ""))
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            os.close(held)
+        ok("a hook never waits for the lock: it skips the write", ([0, 0], before),
+           ([rc for rc, _ in outs], (r8 / "publish.json").read_text(encoding="utf-8")))
+        ok("... and warns once", (True, ""), ("busy" in outs[0][1], outs[1][1]))
+    else:
+        skipped.append("lock-scope cases (no fcntl)")
+
+    # 10. sessions.json read-modify-write is locked: 8 writers × 40 sessions, none lost.
+    sstate = tmp / "sstate"
+    attacher = ("import sys, datetime; sys.path.insert(0, %r); import board as bd\nfrom pathlib import Path\n"
+                "env = {'STATUS_BOARD_STATE': sys.argv[1]}\nnow = datetime.datetime(2026, 12, 1, 9)\n"
+                "for i in range(40):\n    bd.attach_session(env, sys.argv[2] + str(i), Path(sys.argv[1]), now)\n") % str(HERE)
+    procs = [subprocess.Popen([sys.executable, "-c", attacher, str(sstate), f"w{n}-"]) for n in range(8)]
+    ok("sessions.json: concurrent attaches all exit 0", [0] * 8, [p.wait() for p in procs])
+    ok("sessions.json: no attach is lost", 320, len(bd.read_json(sstate / "sessions.json", {})))
+
+    # 12. The fold cache: state.json, keyed by the log's length and hash, never authoritative.
+    r12 = fresh("r12")
+    for n in range(3):
+        rclock.tick()
+        run(["--board", str(r12), "note", "P1", f"note {n}"], rclock, renv)
+    run(["--board", str(r12), "status"], rclock, renv)
+    cache = bd.read_json(r12 / "state.json", {})
+    log = bd.read_log(r12)
+    ok("a read writes state.json keyed by the log's length and hash", (log.length if hasattr(log, "length") else None, log.hash),
+       (cache.get("length"), cache.get("hash")))
+    full = page.render(bd.fold(bd.read_log(r12), "r12"), rclock.now)
+    ok("a fold from the cache renders the same page", full, page.render(bd.load(r12) if hasattr(bd, "load") else None, rclock.now)
+       if hasattr(bd, "load") else None)
+    (r12 / "state.json").write_text(json.dumps({**cache, "board": {"garbage": True}}), encoding="utf-8")
+    ok("a corrupt cache with the right key is rebuilt, never trusted", full,
+       page.render(bd.load(r12), rclock.now) if hasattr(bd, "load") else None)
+    bd.load(r12)
+    real_code_version = bd.code_version
+    bd.code_version = lambda: "other-code"
+    try:
+        ok("a cache written by other code is not read, even at the same schema", (True, None),
+           (bd.read_json(r12 / "state.json", {}).get("code") == real_code_version(),
+            bd.read_cache(r12, bd.read_log(r12), "r12")))
+    finally:
+        bd.code_version = real_code_version
+    rclock.tick()
+    run(["--board", str(r12), "note", "P1", "one more"], rclock, renv)
+    ok("an append retires the cache it outdated", False, bd.read_json(r12 / "state.json", {}).get("hash") == cache.get("hash"))
+except StopIteration:
+    pass
 finally:
-    remove(tmp)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-# ============================================================================================
-# Python 3.9 grammar
-# ============================================================================================
+# =================================================================================================
+# hooks.json, the grammar, and the 1.x suite
+# =================================================================================================
 
-for source in (SCRIPT, TIME_SCRIPT, Path(__file__).resolve()):
+hooks = json.loads((HERE.parent.parent / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+wanted = {("UserPromptSubmit", None, "prompt"), ("Stop", None, "stop"), ("PostToolUse", "Bash", "post-bash"),
+          ("PreToolUse", "Artifact", "pre-artifact"), ("PostToolUse", "Artifact", "post-artifact")}
+found = set()
+board_hooks = []
+for event, groups in hooks.items():
+    for group in groups:
+        for h in group.get("hooks", []):
+            m = re.search(r"check --hook (\S+)", h.get("command", ""))
+            if m and "status-board/board.py" in h.get("command", ""):
+                found.add((event, group.get("matcher"), m.group(1)))
+                board_hooks.append(h["command"])
+                ok(f"hooks.json: {event} {m.group(1)} times out at 3 s", 3, h.get("timeout"))
+ok("hooks.json wires the five modes", wanted, found)
+# The hooks fail open: no python3, no script, or any exception is a silent exit 0.
+bash = shutil.which("bash")
+if bash and os.name == "posix":
+    for command in board_hooks:
+        mode = re.search(r"check --hook (\S+)", command).group(1)
+        no_python = subprocess.run([bash, "-c", command], input="{}", capture_output=True, text=True, timeout=10,
+                                   env={"CLAUDE_PLUGIN_ROOT": str(HERE.parent.parent), "PATH": "/nonexistent"})
+        ok(f"hooks.json {mode}: no python3 on PATH exits 0 silently", (0, "", ""), (no_python.returncode, no_python.stdout, no_python.stderr))
+        no_script = subprocess.run([bash, "-c", command], input="{}", capture_output=True, text=True, timeout=10,
+                                   env={"CLAUDE_PLUGIN_ROOT": "/nonexistent", "PATH": os.environ.get("PATH", "")})
+        ok(f"hooks.json {mode}: a missing script exits 0 silently", (0, "", ""), (no_script.returncode, no_script.stdout, no_script.stderr))
+else:
+    skipped.append("hooks.json shell guards (no bash)")
+real_run_hook = bd.run_hook
+
+
+def exploding_hook(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+bd.run_hook = exploding_hook
+try:
+    hook_out, hook_err = io.StringIO(), io.StringIO()
+    hook_rc = bd.main(["check", "--hook", "stop"], env={"STATUS_BOARD_STATE": tempfile.gettempdir()},
+                      stdin=io.StringIO("{}"), stdout=hook_out, stderr=hook_err)
+finally:
+    bd.run_hook = real_run_hook
+ok("a hook that raises exits 0 with no output at all", (0, "", ""), (hook_rc, hook_out.getvalue(), hook_err.getvalue()))
+
+SOURCES = [HERE / "board.py", Path(__file__).resolve()]
+SOURCES.append(HERE / "page.py")
+SOURCES.append(HERE / "importer.py")
+for source in SOURCES:
     try:
         ast.parse(source.read_text(encoding="utf-8"), feature_version=(3, 9))
         ok(f"{source.name} parses as Python 3.9", True, True)
     except SyntaxError as exc:
         ok(f"{source.name} parses as Python 3.9", "no error", str(exc))
 
+legacy = subprocess.run([sys.executable, str(HERE / "legacy" / "selftest.py")], capture_output=True, text=True)
+m = re.search(r"(\d+) passed, (\d+) failed", legacy.stdout)
+if m is None and "markdown" in legacy.stdout + legacy.stderr:
+    skipped.append("the 1.x suite (pip install markdown)")
+else:
+    ok("the 1.x suite (legacy/selftest.py) passes", (0, "0"), (legacy.returncode, m.group(2) if m else legacy.stderr[-500:]))
+    if m:
+        passed += int(m.group(1))
+
 for note in skipped:
     print(f"skipped: {note}")
-print(f"status_page self-test: {passed} passed, {failed} failed")
+print(f"status-board self-test: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

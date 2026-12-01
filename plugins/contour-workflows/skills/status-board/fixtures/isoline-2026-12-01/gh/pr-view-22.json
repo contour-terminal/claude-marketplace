@@ -1,0 +1,33 @@
+{
+ "state": "MERGED",
+ "mergedAt": "2026-12-01T09:49:07Z",
+ "mergeCommit": {
+  "oid": "b536e2cc23be05ddd5df41a27b38eb2d6242f442"
+ },
+ "statusCheckRollup": [
+  {
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS"
+  },
+  {
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS"
+  },
+  {
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS"
+  },
+  {
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS"
+  },
+  {
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS"
+  },
+  {
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS"
+  }
+ ]
+}

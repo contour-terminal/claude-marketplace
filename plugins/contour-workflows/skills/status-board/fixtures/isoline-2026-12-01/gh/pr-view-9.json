@@ -1,0 +1,31 @@
+{
+ "body": "## Summary\n\nP17a Unit A: the C++ embedding API gains everything the standard WebAssembly C API (`wasm.h`, Unit B) needs to wrap without reaching below `isoline::api`.",
+ "commits": [
+  {
+   "messageHeadline": "fix(tests): cap the memory-bound suite"
+  },
+  {
+   "messageHeadline": "fix(runtime): leave the store unchanged when recording a memory or ta…"
+  },
+  {
+   "messageHeadline": "feat(api): reach globals, tables and tags, and every export by index"
+  },
+  {
+   "messageHeadline": "feat(api): define memories, tables and globals from the host"
+  },
+  {
+   "messageHeadline": "feat(api): instantiate positionally and call without an instance; rep…"
+  },
+  {
+   "messageHeadline": "feat(api): let a store override its engine's limits"
+  },
+  {
+   "messageHeadline": "feat(api): name a funcref's function and a memory's type"
+  }
+ ],
+ "mergeCommit": {
+  "oid": "b50de783cf7ff9f6423c79b75e9700fb2f5d798b"
+ },
+ "mergedAt": "2026-11-27T05:04:24Z",
+ "state": "MERGED"
+}
