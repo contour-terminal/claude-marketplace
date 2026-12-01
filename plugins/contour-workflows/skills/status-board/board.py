@@ -978,15 +978,22 @@ def derive(b: Board, now: datetime.datetime) -> Board:
         blocker.cleared = met  # a target met before the blocker was recorded clears it at once
         blocker.cleared_by = by if met else None
     b.all_blockers = blockers
-    # A need says "not before"; once the phase has started anyway, it no longer blocks its tasks.
-    # Explicit blockers (block, a ledger's "not startable") still do.
+    # A need says "not before". A phase that started anyway (an early start by ruling) carries it down
+    # to the tasks it has not started: those still wait, its begun work does not. A need with no
+    # unstarted task left to hold is waived. Explicit blockers (block, "not startable") always hold.
     started = {t.phase for t in b.tasks.values() if not t.extra and (t.start is not None or t.end is not None)}
-    for blocker in blockers:
-        blocker.waived = blocker.needs and blocker.cleared is None and blocker.holder in started
+    unstarted: dict[str, list[str]] = {}
+    for ref, task in b.tasks.items():
+        if not task.extra and task.start is None and task.end is None and not task.dropped:
+            unstarted.setdefault(task.phase, []).append(ref)
     live_on: dict[str, list[Blocker]] = {}
     for blocker in blockers:
-        if blocker.cleared is None and not blocker.waived:
-            live_on.setdefault(blocker.holder, []).append(blocker)
+        carried = blocker.needs and blocker.cleared is None and blocker.holder in started
+        blocker.waived = carried and not unstarted.get(blocker.holder)
+        if blocker.cleared is not None or blocker.waived:
+            continue
+        for holder in unstarted[blocker.holder] if carried else [blocker.holder]:
+            live_on.setdefault(holder, []).append(blocker)
     b.live_on = live_on
 
     # A landed phase closes everything it still holds at its landing (mistakes B4).
@@ -1175,6 +1182,68 @@ def parse_ledger_line(number: int, raw: str) -> LedgerLine:
                 verb = meaning
                 break
     return LedgerLine(number, text, at, prov, task, verb, rest, body)
+
+
+# A letter-suffixed task (2a, 13a) extends its plan task (2) unless the plan has a row of its own.
+TASK_PART = re.compile(r"^(\d+)([a-z])$")
+# Ledger lines that put a phase into its last plan task (final review, finish): one row per spelling.
+FINAL_LINE = re.compile(r"^(?:Whole-branch final review|Final (?:whole-branch )?review|Finish agent)\b", re.I)
+
+
+def plan_task_of(planned: set | list, task_id: str) -> str | None:
+    """The plan task a logged task id stands for: itself, or the plan task a part (2a) extends."""
+    if task_id in planned:
+        return task_id
+    m = TASK_PART.match(task_id)
+    return m.group(1) if m and m.group(1) in planned else None
+
+
+@dataclasses.dataclass
+class LedgerEntry:
+    """What one ledger line says about a plan task: `verb` (start, report, done) on `task`, or nothing."""
+    line: LedgerLine
+    task: str | None = None
+    verb: str | None = None
+    unknown: bool = False  # it names a task the plan does not have
+    final: bool = False    # a final review or finish line: the plan's last task runs
+
+    def src(self, plan_key: str) -> str:
+        return f"ledger:{plan_key}:{line_key(self.line.text)}" + (":final" if self.final else "")
+
+    def done_data(self) -> dict:
+        data: dict = {"start_too": True}
+        rounds = fix_rounds_in(self.line.rest)
+        if rounds is not None:
+            data["fix_rounds"] = rounds
+        return data
+
+
+def read_ledger(order: list[str], lines: list[tuple[int, str]]) -> list[LedgerEntry]:
+    """The one ledger interpreter, for sync and import alike: one entry per line, in order.
+
+    `order` is the phase's plan task ids (empty: every task id stands for itself). A part (2a) maps to
+    its plan task; only the last part a ledger names ends it, an earlier part's "complete" says
+    nothing. A final review or finish line starts the plan's last task. Pass the whole ledger, even
+    to emit only its tail: whether a part is the last depends on what follows it."""
+    parsed = [parse_ledger_line(number, raw) for number, raw in lines]
+    last_part: dict[str, str] = {}
+    for line in parsed:
+        base = plan_task_of(order, line.task) if line.task else None
+        if base and base != line.task:
+            last_part[base] = line.task
+    entries = []
+    for line in parsed:
+        entry = LedgerEntry(line)
+        if line.task and line.verb:
+            task = plan_task_of(order, line.task) if order else line.task
+            if task is None:
+                entry.unknown = True
+            elif not (line.verb == "done" and task != line.task and last_part.get(task) != line.task):
+                entry.task, entry.verb = task, line.verb
+        elif order and not line.task and FINAL_LINE.match(line.body.strip()):
+            entry.task, entry.verb, entry.final = order[-1], "start", True
+        entries.append(entry)
+    return entries
 
 
 def fix_rounds_in(text: str) -> int | None:
@@ -1679,36 +1748,35 @@ def record_publish(board_dir: Path, path: Path, url: str | None, now: datetime.d
 
 
 def ledger_events(b: Board, phase: Phase, path: Path, lines: list[tuple[int, str]],
-                  mtime: datetime.datetime, now: datetime.datetime, by: str, plan_key: str) -> tuple[list[dict], list[str]]:
-    """Task start/done events from new ledger lines, deduplicated by src."""
+                  mtime: datetime.datetime, now: datetime.datetime, by: str, plan_key: str,
+                  since: int = 1) -> tuple[list[dict], list[str]]:
+    """Task start/done events from the ledger lines numbered `since` and later, deduplicated by src.
+    `lines` is the whole ledger (read_ledger needs what follows a part)."""
     events, unread = [], []
-    planned = {b.tasks[r].id for r in phase.tasks if b.tasks[r].in_plan}
-    for number, raw in lines:
-        line = parse_ledger_line(number, raw)
-        if line.task is None or line.verb is None:
+    order = [b.tasks[r].id for r in phase.tasks if b.tasks[r].in_plan]
+    for entry in read_ledger(order, lines):
+        line = entry.line
+        if line.number < since:
             continue
-        if planned and line.task not in planned:
-            unread.append(f"{path}:{number}: Task {line.task} is not in {phase.id}'s plan")
+        if entry.unknown:
+            unread.append(f"{path}:{line.number}: Task {line.task} is not in {phase.id}'s plan")
+        if entry.verb is None:
             continue
-        ref = f"{phase.id}.{line.task}"
-        src = f"ledger:{plan_key}:{line_key(line.text)}"
+        ref = f"{phase.id}.{entry.task}"
+        src = entry.src(plan_key)
         if src in b.sources:
             continue
         at, prov = (line.at, line.prov) if line.at else (mtime, "inferred")
         task = b.tasks.get(ref)
-        if line.verb == "start" and (task is None or task.start is None):
+        if entry.verb == "start" and (task is None or task.start is None):
             events.append(envelope("task.start", ref, {}, now, at=at, by=by, prov=prov, src=src))
-        elif line.verb == "report" and (task is None or task.report is None):
+        elif entry.verb == "report" and (task is None or task.report is None):
             if task is None or task.start is None:
                 events.append(envelope("task.start", ref, {}, now, at=at, by=by, prov="estimate",
                                        src=src + ":start"))
             events.append(envelope("task.report", ref, {}, now, at=at, by=by, prov=prov, src=src))
-        elif line.verb == "done" and (task is None or task.end is None or better(task.end, Timed(at, prov))):
-            data: dict = {"start_too": True}
-            rounds = fix_rounds_in(line.rest)
-            if rounds is not None:
-                data["fix_rounds"] = rounds
-            events.append(envelope("task.done", ref, data, now, at=at, by=by, prov=prov, src=src))
+        elif entry.verb == "done" and (task is None or task.end is None or better(task.end, Timed(at, prov))):
+            events.append(envelope("task.done", ref, entry.done_data(), now, at=at, by=by, prov=prov, src=src))
         b.sources.add(src)
     return events, unread
 
@@ -1730,10 +1798,10 @@ def sync_ledgers(ctx: Context, b: Board, state: dict) -> tuple[list[dict], list[
             tail = raw[offset:]
             complete = tail[: tail.rfind(b"\n") + 1]
             first = raw[:offset].count(b"\n") + 1
-            lines = list(enumerate(complete.decode("utf-8", "replace").splitlines(), first))
+            lines = list(enumerate(raw[:offset + len(complete)].decode("utf-8", "replace").splitlines(), 1))
             mtime = datetime.datetime.fromtimestamp(stat.st_mtime).replace(microsecond=0)
             plan_key = Path(phase.plans[0]).name if phase.plans else phase.id
-            new, bad = ledger_events(b, phase, path, lines, mtime, ctx.now, "sync:ledger", plan_key)
+            new, bad = ledger_events(b, phase, path, lines, mtime, ctx.now, "sync:ledger", plan_key, first)
             events += new
             unread += bad
             seen[str(path)] = {"size": offset + len(complete), "bytes": len(raw), "mtime": stat.st_mtime}

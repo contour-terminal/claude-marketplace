@@ -120,9 +120,17 @@ PHASE_STATES = [
       ("block", "P1.2", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00")], "P1", "ready"),
     ("ready: the need cleared by a landing (no command typed)",
      [("phase.set", "P2", {"needs": ["P1"]}, "2026-12-01 08:00:00"), ("phase.land", "P1", {}, "2026-12-01 11:00:00")], "P2", "ready"),
-    ("a need is waived once the phase started anyway: its next task is ready",
+    ("a phase that started ahead of its need carries it to its unstarted tasks: blocked",
      [("phase.set", "P1", {"needs": ["P2"]}, "2026-12-01 08:00:00"),
-      ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00")], "P1", "ready"),
+      ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00")], "P1", "blocked"),
+    ("... while its begun work runs",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-12-01 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-12-01 09:00:00")], "P1", "running"),
+    ("a need is waived once every task of the phase has started",
+     [("phase.set", "P1", {"needs": ["P2"]}, "2026-12-01 08:00:00"),
+      ("task.start", "P1.1", {}, "2026-12-01 09:00:00"), ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
+      ("task.start", "P1.2", {}, "2026-12-01 10:00:00"), ("task.done", "P1.2", {}, "2026-12-01 11:00:00"),
+      ("task.start", "P1.3", {}, "2026-12-01 11:00:00"), ("task.done", "P1.3", {}, "2026-12-01 12:00:00")], "P1", "ready"),
     ("running wins over a live blocker on another task",
      [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
       ("block", "P1.2", {"id": "B1", "on": "P2", "what": "w"}, "2026-12-01 10:00:00")], "P1", "running"),
@@ -664,11 +672,15 @@ try:
     has("discovery skips the ledgers of plans outside --match", "note: discover: skipped 2 ledgers whose plan does not match 'isoline-*'", report)
     ok("... and lists none of them", [], [line for line in report.splitlines() if "no such phase" in line or "names no plan" in line])
     # a merged PR lands only what it contains
-    ok("P5b: PR #28 (Task 1 by its commit) lands Task 1, not the phase", (None, (1, 29), "done", "ready"),
-       (b.phases["P5b"].landed, bd.counts(b, b.phases["P5b"]), b.tasks["P5b.1"].state, b.tasks["P5b.0"].state))
+    ok("P5b: PR #28 (Task 1 by its commit) lands Task 1, not the phase", (None, (1, 29), "done"),
+       (b.phases["P5b"].landed, bd.counts(b, b.phases["P5b"]), b.tasks["P5b.1"].state))
+    ok("... and, started ahead of P5-P7, its unstarted tasks wait on them: P5b is blocked",
+       ("blocked", ["P5", "P6", "P7"], {"blocked"}),
+       (b.phases["P5b"].state, [bl.target for bl in b.live_on.get("P5b.2", [])],
+        {b.tasks[r].state for r in b.phases["P5b"].tasks if r != "P5b.1" and b.tasks[r].in_plan}))
     has("... said so in the report", "note: P5b: PR isoline#28 lands Task 1, not the phase", report)
     ok("... and is not P5b's landing PR, so sync never lands P5b on it", None, b.phases["P5b"].pr)
-    ok("P17a: Units A and B1 merged, 9 of 24 tasks, Task 10 blocked in progress", (None, (9, 24), "blocked", "running"),
+    ok("P17a: Units A and B1 merged, 9 of 24 tasks, Task 10 blocked in progress", (None, (9, 24), "blocked", "blocked"),
        (b.phases["P17a"].landed, bd.counts(b, b.phases["P17a"]), b.tasks["P17a.10"].state, b.phases["P17a"].state))
     has("... PR #9 by its title's unit", "note: P17a: PR isoline#9 lands Unit A (Tasks 1–4), not the phase", report)
     has("... PR #12 by the unit its ledger names", "note: P17a: PR isoline#12 lands Unit B1 (Tasks 5–9), not the phase", report)
@@ -680,8 +692,8 @@ try:
        sorted(line.split()[0] for n, line in enumerate(report.splitlines()) if line[:3] in ("FIX", "VF ", "X  ") and n > side_at))
     # a roadmap row with no plan is no phase of zero tasks
     has("P5c is roadmap-only in the report", "P5c  waiting no plan yet ", report)
-    # a phase with a task in progress runs, even while that task waits
-    ok("P6 runs while Task 15 (part 1 done) waits on P5", ("running", "blocked", (14, 17)),
+    # a begun task that waits does not make a phase ready: P6 has nothing left that can run
+    ok("P6 is blocked while Task 15 (part 1 done) and Tasks 16-17 wait on P5", ("blocked", "blocked", (14, 17)),
        (b.phases["P6"].state, b.tasks["P6.15"].state, bd.counts(b, b.phases["P6"])))
     ok("P7.6's report line (DONE <sha>, a git commit) never ends the task", ("running", None),
        (b.tasks["P7.6"].state, b.tasks["P7.6"].end))
@@ -712,6 +724,50 @@ try:
     ok("import --ack dismisses a gap", (0, True), (rc, b.gaps["1"].acked))
     rc, out, _ = run(["-C", str(irepo), "check", "--json"], iclock, ienv)
     ok("an import records the ledgers it read: no drift after it", False, "S2" in {s["code"] for s in json.loads(out)["signals"]})
+
+    # sync and import read a ledger through one interpreter: the same lines, the same task events
+    lane_ledger = tmp / "lane" / ".superpowers" / "sdd" / "p5" / "progress.md"
+    lane_ledger.parent.mkdir(parents=True)
+    lane_ledger.write_text("\n".join([
+        "# SDD ledger — plan: ~/plans/2026-11-26-isoline-p05-x.md",
+        "2026-11-27 04:10:12 Task 2a: dispatched",
+        "2026-11-27 05:04:23 Task 2a: complete (review clean)",
+        "2026-11-27 11:24:20 Task 2b: dispatched",
+        "2026-11-27 12:03:19 Task 2b: implementer DONE a1d8310",
+        "2026-11-27 12:09:16 Task 2b: complete (review clean after 1 fix round)",
+        "2026-11-27 13:00:00 Task 9: complete",
+        "2026-12-01 00:37:28 Whole-branch final review dispatched early",
+    ]) + "\n", encoding="utf-8")
+    shared = board_of([("phase.add", "P5", {"name": "Compiler"}, "2026-11-27 00:00:00"),
+                       ("plan.import", "P5", {"path": "p5.md", "tasks": [["1", "a"], ["2", "b"], ["3", "c"]]},
+                        "2026-11-27 00:00:00")])
+    numbered = list(enumerate(lane_ledger.read_text(encoding="utf-8").splitlines(), 1))
+    synced, unread = bd.ledger_events(shared, shared.phases["P5"], lane_ledger, numbered[1:], NOW, NOW,
+                                      "sync:ledger", "p5.md")
+    imp = importer.Importer(bd.Context(tmp, tmp, NOW, None, False, None, "migrate", {}, print, print),
+                            log_of([("phase.add", "P5", {"name": "Compiler"}, "2026-11-27 00:00:00"),
+                                    ("plan.import", "P5", {"path": "p5.md", "tasks": [["1", "a"], ["2", "b"], ["3", "c"]]},
+                                     "2026-11-27 00:00:00")]), None)
+    imp.import_ledger("P5", lane_ledger)
+
+    def task_events(events: list[dict]) -> list[tuple]:
+        return sorted((e["type"], e["ref"], e["at"], e["src"]) for e in events if e["type"].startswith("task.")
+                      and not e["src"].endswith(":start"))
+    ok("sync and import read the same ledger lines alike", task_events(imp.events), task_events(synced))
+    ok("... a part maps to its plan task, the last part ends it, the final review runs the last task",
+       [("task.done", "P5.2", "2026-11-27 12:09:16"), ("task.report", "P5.2", "2026-11-27 12:03:19"),
+        ("task.start", "P5.2", "2026-11-27 04:10:12"), ("task.start", "P5.2", "2026-11-27 11:24:20"),
+        ("task.start", "P5.3", "2026-12-01 00:37:28")],
+       [e[:3] for e in task_events(synced)])
+    ok("... and both name the task the plan lacks", (True, True),
+       (any("Task 9 is not in P5's plan" in u for u in unread), any("no task 9" in text for _, text in imp.gaps)))
+    fresh = board_of([("phase.add", "P5", {"name": "Compiler"}, "2026-11-27 00:00:00"),
+                      ("plan.import", "P5", {"path": "p5.md", "tasks": [["1", "a"], ["2", "b"], ["3", "c"]]},
+                       "2026-11-27 00:00:00")])
+    tail, _ = bd.ledger_events(fresh, fresh.phases["P5"], lane_ledger, numbered[1:], NOW, NOW, "sync:ledger", "p5.md", 3)
+    ok("sync of a tail reads the whole ledger: 2a's complete (line 3) is no end of Task 2",
+       [("task.start", "P5.2"), ("task.report", "P5.2"), ("task.done", "P5.2"), ("task.start", "P5.3")],
+       [(e["type"], e["ref"]) for e in tail if not e["src"].endswith(":start")])
 
     # lanes.toml
     lanes = importer.parse_toml('[P13]\nrepo = "core-cpp"  # gh key\nbranch = "feature/x"\nledgers = ["a", "b"]\n[P5]\nlanding_pr = "isoline#32"\n')

@@ -57,10 +57,6 @@ SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
 # A 1.x log title names its plan task up front: "Task 17: …", "P19a Task 1: …", "Preflight + Task 1: …";
 # "Rebase onto P4's Task 8 head" names someone else's.
 TITLE_TASK = re.compile(r"^(?:(?:P\d+[a-z]?|Pre-?flight \+)\s+)?Task ([\w-]+)\b", re.I)
-# A letter-suffixed task (2a, 13a) extends its plan task (2) unless the plan has a row of its own.
-TASK_PART = re.compile(r"^(\d+)([a-z])$")
-# Ledger lines that put a phase into its last plan task (final review, finish): data, one row per spelling.
-FINAL_LINE = re.compile(r"^(?:Whole-branch final review|Final (?:whole-branch )?review|Finish agent)\b", re.I)
 STATUS_ROW = re.compile(r"^\|(.+)\|\s*$")
 STATUS_MERGED = re.compile(r"Merged (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 STATUS_PR = re.compile(r"\bPR #(\d+)\b")
@@ -84,14 +80,6 @@ def sha1(text: str) -> str:
 
 def phase_id(number: str, letter: str = "") -> str:
     return f"P{int(number)}{letter}"
-
-
-def plan_task_of(planned: set, task_id: str) -> str | None:
-    """The plan task a logged task id stands for: itself, or the plan task a part (2a) extends."""
-    if task_id in planned:
-        return task_id
-    m = TASK_PART.match(task_id)
-    return m.group(1) if m and m.group(1) in planned else None
 
 
 def task_range(order: list[str], first: str, last: str) -> list[str]:
@@ -469,14 +457,9 @@ class Importer:
         phase = self.board.phases[pid]
         plan_key = Path(phase.plans[0]).name if phase.plans else pid
         order = [self.board.tasks[r].id for r in phase.tasks if self.board.tasks[r].in_plan]
-        planned = set(order)
         raw = read_lines(path)
-        parsed = [bd.parse_ledger_line(n, line) for n, line in enumerate(raw, 1)]
-        last_part: dict[str, str] = {}  # plan task → its last part the ledger names: only that one ends it
-        for line in parsed:
-            base = plan_task_of(planned, line.task) if line.task else None
-            if base and base != line.task:
-                last_part[base] = line.task
+        entries = bd.read_ledger(order, list(enumerate(raw, 1)))
+        parsed = [entry.line for entry in entries]
         mtime = mtime_of(path)
         worktree = path.parents[3]
         is_git = (worktree / ".git").exists()
@@ -492,43 +475,32 @@ class Importer:
             return (before, "estimate") if before else (mtime, "inferred")
 
         unknown = self.unknown_tasks.setdefault(pid, set())
-        for index, line in enumerate(parsed):
+        for index, entry in enumerate(entries):
+            line = entry.line
             if not line.text or index == 0:
                 continue
-            key = f"ledger:{plan_key}:{bd.line_key(line.text)}"
+            key = entry.src(plan_key)
             at, prov = when_of(index)
             body = line.body
-            if line.task and line.verb:
-                task_id = plan_task_of(planned, line.task) if planned else line.task
-                if task_id is None:
-                    if line.task not in unknown:
-                        unknown.add(line.task)
-                        self.gap(f"{pid}", f"ledger names Task {line.task} ({line.verb}): {pid}'s plan has no task "
-                                           f"{line.task} — {path.parents[3].name}/…/progress.md:{line.number}")
-                    continue
-                ref = f"{pid}.{task_id}"
-                if line.verb == "start":
-                    self.emit("task.start", ref, {}, key, at=at, prov=prov)
-                elif line.verb == "report":
-                    self.emit("task.start", ref, {}, key + ":start", at=at, prov="estimate")
-                    self.emit("task.report", ref, {}, key, at=at, prov=prov)
-                    self.import_commits(ref, line.rest, worktree, is_git, "report")
-                elif task_id != line.task and last_part.get(task_id) != line.task:
-                    pass  # an earlier part is complete; its plan task goes on with the next part
-                else:
-                    data: dict = {"start_too": True}
-                    rounds = bd.fix_rounds_in(line.rest)
-                    if rounds is not None:
-                        data["fix_rounds"] = rounds
-                    self.emit("task.done", ref, data, key, at=at, prov=prov)
-                    self.import_commits(ref, line.rest, worktree, is_git)
+            if entry.unknown and line.task not in unknown:
+                unknown.add(line.task)
+                self.gap(f"{pid}", f"ledger names Task {line.task} ({line.verb}): {pid}'s plan has no task "
+                                   f"{line.task} — {path.parents[3].name}/…/progress.md:{line.number}")
+            ref = f"{pid}.{entry.task}"
+            if entry.verb == "start":
+                self.emit("task.start", ref, {}, key, at=at, prov=prov)
+            elif entry.verb == "report":
+                self.emit("task.start", ref, {}, key + ":start", at=at, prov="estimate")
+                self.emit("task.report", ref, {}, key, at=at, prov=prov)
+                self.import_commits(ref, line.rest, worktree, is_git, "report")
+            elif entry.verb == "done":
+                self.emit("task.done", ref, entry.done_data(), key, at=at, prov=prov)
+                self.import_commits(ref, line.rest, worktree, is_git)
             ruling = LEDGER_RULING.match(body.strip())
             if ruling:
                 for n, part in enumerate(p for p in NUMBERED.split(ruling.group(1)) if p.strip()):
                     text = first_clause(part, 300)
                     self.emit("decide", None, {"text": text, "by": "ruling", "phase": pid}, f"{key}:ruling:{n}", at=at, prov=prov)
-            if order and not line.task and FINAL_LINE.match(body.strip()):
-                self.emit("task.start", f"{pid}.{order[-1]}", {}, key + ":final", at=at, prov=prov)
             self.import_blockers(pid, line, key, at, prov)
             if HANDOVER.search(line.text) and not (line.task and line.verb):
                 self.emit("note", pid, {"text": first_clause(line.text, 300)}, key + ":note", at=at, prov=prov)
@@ -626,7 +598,7 @@ class Importer:
             planned = {self.board.tasks[x].id for x in phase.tasks if self.board.tasks[x].in_plan}
             m = TITLE_TASK.search(r.get("title", ""))
             local = r["task"].split(".", 1)[1] if "." in r["task"] else r["task"]
-            base = plan_task_of(planned, m.group(1)) if m else None
+            base = bd.plan_task_of(planned, m.group(1)) if m else None
             if m and base and base != m.group(1):
                 ref = f"{pid}.{base}"  # a part goes on with its plan task, after the log task that began it
                 parts.setdefault(ref, [owner for owner, mapped in mapping.items() if mapped == ref]).append(r["task"])
