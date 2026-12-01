@@ -503,6 +503,101 @@ try:
 
     check_page(out_page.read_text(encoding="utf-8"), "CLI page", bd.read_log(store).hash, ("p7", "p7-t1", "p5", "p7-t3"))
 
+    # =============================================================================================
+    # Hooks (design §7): recorded stdin JSON per mode
+    # =============================================================================================
+
+    def hook(mode: str, payload: dict, hook_env: dict | None = None) -> tuple[int, str]:
+        rc, out, _ = run(["check", "--hook", mode], clock, hook_env or env, json.dumps(payload))
+        return rc, out.strip()
+
+    ok("prompt: an unattached session is silent", (0, ""), hook("prompt", {"session_id": "s1", "cwd": R}))
+    ok("post-bash: a command without board.py is ignored", (0, ""),
+       hook("post-bash", {"session_id": "s1", "cwd": R, "tool_input": {"command": "ls"}}))
+    ok("... and attaches nothing", {}, bd.read_json(tmp / "state" / "sessions.json", {}))
+    hook("post-bash", {"session_id": "s1", "cwd": "/", "tool_input": {"command": f"python3 board.py -C {R} note P7 x"}})
+    ok("post-bash: board.py -C attaches the session", str(store), bd.read_json(tmp / "state" / "sessions.json", {}).get("s1", {}).get("board_dir"))
+    hook("post-bash", {"session_id": "s2", "cwd": "/", "tool_input": {"command": f"STATUS_BOARD={store} python3 board.py note P7 x"}})
+    ok("post-bash: STATUS_BOARD= in the command attaches", str(store), bd.read_json(tmp / "state" / "sessions.json", {}).get("s2", {}).get("board_dir"))
+    rc, line = hook("prompt", {"session_id": "s1", "cwd": R})
+    has("prompt: S1 unpublished names the events", "1 event unpublished", line)
+    has("prompt: and the publish to make", "https://claude.ai/artifact/AbC123", line)
+    rc, line = hook("stop", {"session_id": "s1", "cwd": R})
+    ok("stop: S1 blocks the turn", "block", json.loads(line).get("decision") if line else None)
+    ok("stop: never when stop_hook_active", (0, ""), hook("stop", {"session_id": "s1", "stop_hook_active": True}))
+    hook("post-artifact", {"session_id": "s1", "cwd": R, "tool_input": {"file_path": str(out_page)},
+                           "tool_response": {"content": [{"type": "text", "text": "Published https://claude.ai/artifact/AbC123 (v4)"}]}})
+    meta = bd.page_meta(out_page)
+    ok("post-artifact: records the hash the page carries", meta["hash"], bd.read_json(store / "publish.json", {}).get("published_hash"))
+    ok("stop: silent once published", (0, ""), hook("stop", {"session_id": "s1", "cwd": R}))
+    hook("post-artifact", {"session_id": "s1", "tool_input": {"file_path": str(out_page), "url": "https://claude.ai/artifact/New42"}})
+    ok("post-artifact: the tool input's url is recorded (§7 fallback)", "https://claude.ai/artifact/New42",
+       bd.read_json(store / "publish.json", {}).get("url"))
+    hook("post-artifact", {"session_id": "s1", "tool_input": {"file_path": str(tmp / "other.html")}})
+    ok("post-artifact: another file is ignored", "https://claude.ai/artifact/New42", bd.read_json(store / "publish.json", {}).get("url"))
+    clock.tick()
+    run(["-C", R, "note", "P7", "more"], clock, env)
+    run(["-C", R, "published", "--unavailable"], clock, env)
+    rc, line = hook("stop", {"session_id": "s1", "cwd": R})
+    ok("S7: a missing Artifact tool turns the block into a warning", (False, True),
+       ("decision" in json.loads(line), "systemMessage" in json.loads(line)))
+    later = Clock(clock.now + datetime.timedelta(hours=3))
+    rc, out, _ = run(["check", "--hook", "prompt"], later, env, json.dumps({"session_id": "s1"}))
+    has("S3: silence while a phase runs", "no event for 3 h", out)
+    run(["-C", R, "phase", "set", "P7", "--eta", "2026-12-01 10:00:00"], clock, env)
+    rc, out, _ = run(["check", "--hook", "prompt"], later, env, json.dumps({"session_id": "s1"}))
+    has("S4: overdue ETA", "P7 overdue", out)
+    much_later = Clock(clock.now + datetime.timedelta(hours=9))
+    rc, out, _ = run(["-C", R, "check", "--json"], much_later, env)
+    codes = {s["code"] for s in json.loads(out)["signals"]}
+    ok("S5: a task running 8 h with no event of its own", True, "S5" in codes)
+    stale_session = Clock(clock.now + datetime.timedelta(hours=25))
+    rc, out, _ = run(["check", "--hook", "prompt"], stale_session, env, json.dumps({"session_id": "s1"}))
+    ok("a session idle for 24 h is detached", (0, ""), (rc, out))
+    ok("a hook never fails the session on bad input", 0, run(["check", "--hook", "stop"], clock, env, "{not json")[0])
+
+    # =============================================================================================
+    # Sync: ledgers with both line shapes, and GitHub through a fake gh
+    # =============================================================================================
+
+    ledger = tmp / "lane" / ".superpowers" / "sdd" / "p7" / "progress.md"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(f"# SDD ledger — plan: {plan}\nTask 2: dispatched (BASE abc)\n"
+                      "2026-12-01 09:40:00 Task 2: complete (review clean after 2 fix rounds)\nTask 9: complete\n", encoding="utf-8")
+    run(["-C", R, "phase", "set", "P7", "--ledger", str(ledger)], clock, env)
+    rc, out, _ = run(["-C", R, "check", "--json"], clock, env)
+    ok("S2: a registered ledger that moved is drift", True, "S2" in {s["code"] for s in json.loads(out)["signals"]})
+    fake = tmp / "bin"
+    fake.mkdir()
+    (fake / "gh").write_text("#!/bin/sh\ncat \"$GH_FIXTURE\"\n", encoding="utf-8")
+    (fake / "gh").chmod(0o755)
+    (tmp / "pr.json").write_text(json.dumps({"state": "MERGED", "mergedAt": "2026-12-01T09:00:00Z",
+                                             "mergeCommit": {"oid": "abcdef1234567890"},
+                                             "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}))
+    os.environ["PATH"] = f"{fake}{os.pathsep}{os.environ['PATH']}"
+    os.environ["GH_FIXTURE"] = str(tmp / "pr.json")
+    run(["-C", R, "phase", "add", "P8", "AOT"], clock, env)
+    run(["-C", R, "phase", "set", "P8", "--pr", "isoline#40"], clock, env)
+    run(["-C", R, "set", "--repos", "isoline=contour-terminal/isoline"], clock, env)
+    clock.tick()
+    rc, out, err = run(["-C", R, "sync"], clock, env)
+    has("sync: the ledger's dispatched line starts P7.2", "task.start P7.2", out)
+    has("sync: the dated complete line finishes it", "task.done P7.2", out)
+    has("sync: a gh merge lands the phase", "phase.land P8", out)
+    has("sync: a Task line the plan lacks is reported with file:line", f"{ledger}:4: Task 9 is not in P7's plan", err)
+    b = bd.derive(bd.fold(bd.read_log(store)), clock.now)
+    ok("sync: the done time is the line's own", (t("2026-12-01 09:40:00"), "ledger", 2),
+       (b.tasks["P7.2"].end.at, b.tasks["P7.2"].end.prov, b.tasks["P7.2"].fix_rounds))
+    ok("sync: the undated start is inferred from the file", "inferred", b.tasks["P7.2"].start.prov)
+    ok("sync: the land is at the merge time, local", t("2026-12-01 10:00:00"), b.phases["P8"].landed.at)
+    rc, out, _ = run(["-C", R, "sync"], clock, env)
+    has("sync is idempotent", "sync: 0 events", out)
+    with ledger.open("a", encoding="utf-8") as f:
+        f.write("2026-12-01 10:30:00 Task 3: dispatched\n")
+    rc, out, _ = run(["-C", R, "sync", "--ledgers"], clock, env)
+    has("sync reads only the new tail", "task.start P7.3", out)
+    has("... one event", "sync: 1 event\n", out)
+
 except StopIteration:
     pass
 finally:
@@ -512,6 +607,18 @@ finally:
 # hooks.json, the grammar, and the 1.x suite
 # =================================================================================================
 
+hooks = json.loads((HERE.parent.parent / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+wanted = {("UserPromptSubmit", None, "prompt"), ("Stop", None, "stop"), ("PostToolUse", "Bash", "post-bash"),
+          ("PostToolUse", "Artifact", "post-artifact")}
+found = set()
+for event, groups in hooks.items():
+    for group in groups:
+        for h in group.get("hooks", []):
+            m = re.search(r"status-board/board\.py\" check --hook (\S+)", h.get("command", ""))
+            if m:
+                found.add((event, group.get("matcher"), m.group(1)))
+                ok(f"hooks.json: {event} {m.group(1)} times out at 3 s", 3, h.get("timeout"))
+ok("hooks.json wires the four modes", wanted, found)
 
 SOURCES = [HERE / "board.py", Path(__file__).resolve()]
 SOURCES.append(HERE / "page.py")
