@@ -1396,14 +1396,21 @@ try:
     run(["--board", str(r12), "note", "P1", "one more"], rclock, renv)
     ok("an append retires the cache it outdated", False, bd.read_json(r12 / "state.json", {}).get("hash") == cache.get("hash"))
 
-    # Offline mode: `render --local` writes a Markdown checklist to a local file; writing it is the publish,
+    # Offline mode: `render --local` writes a Markdown status list to a local file; writing it is the publish,
     # so no artifact is ever asked for. The artifact stays the default: a plain render switches back.
     rl = fresh("rl")
     md = tmp / "review" / "rl.md"
     for argv in (["phase", "add", "P2", "Two"], ["land", "P2"], ["start", "P1.a", "--extra", "Alpha"],
                  ["done", "P1.a"], ["start", "P1.b", "--extra", "Beta"],
                  ["block", "P1", "--on", "owner:badge registration", "needs the badge"],
-                 ["followup", "add", "pool over arena", "--phase", "P1"], ["decide", "go easy on RAM"]):
+                 ["followup", "add", "pool over arena", "--phase", "P1"], ["decide", "go easy on RAM"],
+                 ["followup", "add", "old idea"], ["followup", "close", "F2"],
+                 ["phase", "add", "P3", "Three"], ["start", "P3.a", "--title", "Gamma"], ["park", "P3", "--why", "night rule"],
+                 ["phase", "add", "P4", "Four"], ["start", "P4.a", "--title", "Delta"],
+                 ["block", "P4.a", "waits on vendor", "--on", "ext:vendor"],
+                 ["start", "P4.b", "--title", "Epsilon"], ["drop", "P4.b", "not needed"],
+                 ["phase", "add", "P5", "Five"], ["start", "P5.a", "--title", "Eta"], ["done", "P5.a"],
+                 ["phase", "add", "P6", "Six"]):
         rclock.tick()
         rc, _, err = run(["--board", str(rl), *argv], rclock, renv)
         ok(f"local board: {' '.join(argv[:2])}", (0, ""), (rc, err))
@@ -1412,17 +1419,24 @@ try:
     ok("render --local: exit 0, one 'local:' line naming the file", (0, f"local: {md.resolve()}", ""),
        (rc, out.strip().rsplit(" (seq", 1)[0], err))
     text = md.read_text(encoding="utf-8") if md.is_file() else ""
-    for needle in ("# rl\n", "- [x] P2 Two", "- [ ] P1 One", "  - [x] P1.a Alpha", "  - [ ] P1.b Beta — running",
-                   "## Waiting on you", "- [ ] B1 badge registration (P1)", "## Follow-ups",
-                   "- [ ] F1 pool over arena (P1)", "go easy on RAM"):
+    # every state is one leading emoji instead of a checkbox, so "in progress" shows at a glance
+    for needle in ("# rl\n", "\n✅ done · 🔄 running · ⛔ blocked · 🟢 ready · ⏸️ parked · ⬜ not started · 🗑️ dropped\n",
+                   "- ✅ P2 Two — landed", "- 🔄 P1 One\n", "  - ✅ P1.a Alpha\n", "  - 🔄 P1.b Beta\n",
+                   "- ⏸️ P3 Three — 0/1\n", "  - ⏸️ P3.a Gamma\n", "- ⛔ P4 Four", "  - ⛔ P4.a Delta — waits on vendor\n",
+                   "  - 🗑️ ~~P4.b Epsilon~~\n", "- 🟢 P5 Five — 1/1\n", "- ⬜ P6 Six\n",
+                   "## Waiting on you", "- 👉 B1 badge registration (P1)", "## Follow-ups",
+                   "- ⬜ F1 pool over arena (P1)", "- ✅ F2 old idea", "go easy on RAM"):
         has(f"local page has {needle!r}", needle, text)
+    ok("the legend sits right under the summary line", True,
+       text.split("\n")[4].startswith("✅ done ·") and "phases landed" in text.split("\n")[2])
+    ok("the local page has no checkboxes left", (False, False), ("[ ]" in text, "[x]" in text))
     ok("the local page is plain Markdown, no HTML", False, "<html" in text or "<div" in text)
     rc, out, _ = run(["--board", str(rl), "check"], rclock, renv)
     ok("check: a local page is never stale", (0, ""), (rc, out))
     rclock.tick()
     rc, out, _ = run(["--board", str(rl), "done", "P1.b"], rclock, renv)
     ok("an event rewrites the local page and asks for no artifact", (0, False, True),
-       (rc, "publish:" in out, "- [x] P1.b Beta" in md.read_text(encoding="utf-8")))
+       (rc, "publish:" in out, "  - ✅ P1.b Beta\n" in md.read_text(encoding="utf-8")))
     ok("…and its 'local:' line", True, f"local: {md.resolve()}" in out)
     rc, out, _ = run(["--board", str(rl), "check"], rclock, renv)
     ok("check stays quiet after the event", (0, ""), (rc, out))

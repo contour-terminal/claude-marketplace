@@ -2180,7 +2180,7 @@ def publish_line(board_dir: Path, b: Board) -> str | None:
 
 
 def render_to(board_dir: Path, b: Board, out: Path, now: datetime.datetime) -> int:
-    """Write the page: HTML for the artifact, or — on a local board — the Markdown checklist, which is
+    """Write the page: HTML for the artifact, or — on a local board — the Markdown status list, which is
     recorded as published at once (there is nothing else to publish it to)."""
     import page  # noqa: PLC0415  (the renderer loads only when a page is written)
     local = is_local(read_json(board_dir / PUBLISH, {}))
@@ -3363,7 +3363,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = cmd("tick", "the periodic check-in: sync, auto-closures, check, render; silent when nothing is due")
     c = cmd("status", "a few lines: where the run stands")
     c.add_argument("phase", nargs="?")
-    c.add_argument("--markdown", action="store_true", help="the board as a Markdown checklist, for a chat reply")
+    c.add_argument("--markdown", action="store_true", help="the board as a Markdown status list, for a chat reply")
     c = cmd("graph", "waits-on and unblocks")
     c.add_argument("phase", nargs="?")
     c = cmd("log", "the events")
@@ -3372,7 +3372,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--type", help="only events of this type, e.g. decide")
     c = cmd("render", "write the page")
     c.add_argument("--out")
-    c.add_argument("--local", action="store_true", help="offline: a Markdown checklist in a local file, no artifact")
+    c.add_argument("--local", action="store_true", help="offline: a Markdown status list in a local file, no artifact")
     c = cmd("published", "record a publish (the PostToolUse hook does this)")
     c.add_argument("--url")
     c.add_argument("--path")

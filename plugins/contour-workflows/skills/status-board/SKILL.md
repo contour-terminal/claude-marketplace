@@ -116,12 +116,13 @@ disk — make the board local once:
 $B render --out <repo>/STATUS.md --local     # or any path; prints `local: <path> (seq N)`
 ```
 
-The page is then a Markdown checklist — `- [x]` done, `- [ ]` not done, per phase and task, with
-**Waiting on you**, follow-ups and the latest decisions — and every event rewrites it. Writing the
+The page is then a Markdown list with one state emoji per phase, task and follow-up — legend
+`✅ done · 🔄 running · ⛔ blocked · 🟢 ready · ⏸️ parked · ⬜ not started · 🗑️ dropped`, and 👉 for
+**Waiting on you** — plus the latest decisions, and every event rewrites it. Writing the
 file *is* the publish: no `publish:` line, no Artifact call, and the hooks never block for it. A
 later `$B render --out <file>.html` (without `--local`) returns the board to the artifact.
 
-`$B status --markdown` prints the same checklist on any board, local or not: paste it into a reply
+`$B status --markdown` prints the same list on any board, local or not: paste it into a reply
 when the owner asks for the status in the chat.
 
 ## The hooks (shipped with the plugin)
