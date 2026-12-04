@@ -1439,6 +1439,249 @@ try:
     # A board never rendered with --local stays an artifact board: status --markdown still works for the chat.
     rc, out, _ = run(["--board", str(r1), "status", "--markdown"], rclock, renv)
     ok("status --markdown works on an artifact board too", (0, True), (rc, out.startswith("# r1\n")))
+
+    # =============================================================================================
+    # Reliability: tick, the publish-lag hook, unblock by ref, release conditions, tracked
+    # follow-ups, park, and overlong steps
+    # =============================================================================================
+
+    kclock = Clock(t("2026-12-02 09:00:00"))
+    kstate = tmp / "kstate"
+    kenv = {**env, "STATUS_BOARD_STATE": str(kstate)}
+    items = tmp / "gh-items"
+    items.mkdir()
+    kbin = tmp / "kbin"
+    kbin.mkdir()
+    # gh api repos/O/R/issues/N → $GH_ITEMS/repos_O_R_issues_N.json, or exit 1 (offline, unknown); every call logged
+    (kbin / "gh").write_text('#!/bin/sh\necho "$2" >> "$GH_ITEMS/calls"\nf="$GH_ITEMS/$(echo "$2" | tr / _).json"\n'
+                             '[ -f "$f" ] && cat "$f" || exit 1\n', encoding="utf-8")
+    (kbin / "gh").chmod(0o755)
+    saved_path = os.environ["PATH"]
+    os.environ["PATH"] = f"{kbin}{os.pathsep}{saved_path}"
+    os.environ["GH_ITEMS"] = str(items)
+
+    def gh_item(slug: str, number: int, body: dict) -> None:
+        (items / f"repos_{slug.replace('/', '_')}_issues_{number}.json").write_text(json.dumps(body), encoding="utf-8")
+
+    def gh_calls() -> list[str]:
+        calls = items / "calls"
+        return calls.read_text(encoding="utf-8").split() if calls.exists() else []
+
+    def k(board: Path, *argv: str) -> tuple[int, str, str]:
+        kclock.tick()
+        return run(["--board", str(board), *argv], kclock, kenv)
+
+    kplan = tmp / "k-plan.md"
+    kplan.write_text("# K\n### Task 1: One\n### Task 2: Two\n### Task 3: Three\n", encoding="utf-8")
+
+    def kboard(name: str) -> tuple[Path, Path]:
+        d = tmp / "reliability" / name
+        k(d, "init", name, "--title", name)
+        k(d, "phase", "add", "P1", "One", "--plan", str(kplan))
+        k(d, "import-plan", "P1")
+        k(d, "phase", "add", "P2", "Two")
+        page_file = tmp / "reliability" / f"{name}.html"
+        k(d, "render", "--out", str(page_file))
+        k(d, "published", "--url", f"https://claude.ai/artifact/{name}")
+        return d, page_file
+
+    # 1. tick: silent when current; one line and exit 2 when a publish is due; exit 1 for a warning alone.
+    k1, k1_page = kboard("k1")
+    ok("tick: silent and 0 on a current, published board", (0, "", ""), k(k1, "tick"))
+    k(k1, "start", "P1.1")
+    rc, out, _ = k(k1, "tick")
+    ok("tick: a publish due exits 2 on one line", (2, 1), (rc, len(out.splitlines())))
+    has("tick: the line names the publish", f"publish: {k1_page} → https://claude.ai/artifact/k1", out)
+    k(k1, "published")
+    ok("tick: silent again once published", (0, ""), k(k1, "tick")[:2])
+    ledger = tmp / "reliability" / "k1-progress.md"
+    ledger.write_text("Task 1: complete\n", encoding="utf-8")
+    k(k1, "phase", "set", "P1", "--ledger", str(ledger))
+    k(k1, "published")
+    rc, out, _ = k(k1, "tick")
+    ok("tick: syncs the ledger (P1.1 done) and asks for the publish", (2, "done"),
+       (rc, bd.load(k1).tasks["P1.1"].end and "done"))
+    has("tick: names what it logged", "1 new: task.done P1.1", out)
+    k(k1, "published")
+    k(k1, "block", "P1.2", "waits", "--on", "ext:a vendor fix")
+    k(k1, "published")
+    kclock.tick(13 * 60)
+    rc, out, _ = k(k1, "tick")
+    ok("tick: a warning alone exits 1, no publish named", (1, False), (rc, "publish:" in out))
+    has("tick: a block open past 12 h (S9)", "B1 on P1.2 open 13 h", out)
+
+    # 2. The publish-lag hook: one line only when unpublished events are >30 min newer than the page.
+    def lag_hook(board: Path, command: str | None = None, hook_env: dict | None = None) -> str:
+        payload = {"session_id": "k", "cwd": "/", "tool_input": {"command": command or f"python3 board.py --board {board} note P1 x"}}
+        return run(["check", "--hook", "post-bash-publish"], kclock, hook_env or kenv, json.dumps(payload))[1].strip()
+
+    k2, k2_page = kboard("k2")
+    ok("lag hook: silent when the page is current", "", lag_hook(k2))
+    k(k2, "note", "P1", "ten minutes on")
+    ok("lag hook: silent while the lag is under 30 min", "", lag_hook(k2))
+    kclock.tick(40)
+    k(k2, "note", "P1", "forty minutes on")
+    line = lag_hook(k2)
+    ok("lag hook: one JSON line for Claude", 1, len(line.splitlines()))
+    context = json.loads(line or "{}").get("hookSpecificOutput", {}).get("additionalContext", "")
+    has("lag hook: names the lag, the path and the url",
+        f"status board page is 42 min behind its events: publish {k2_page} → https://claude.ai/artifact/k2", context)
+    ok("lag hook: a command without board.py is silent", "", lag_hook(k2, "ls -l"))
+    k2_publish = bd.read_json(k2 / bd.PUBLISH, {})
+    bd.write_json(k2 / bd.PUBLISH, {**k2_publish, "mode": bd.LOCAL_MODE})
+    ok("lag hook: a local board is never reminded (writing its file is the publish)", "", lag_hook(k2))
+    bd.write_json(k2 / bd.PUBLISH, k2_publish)
+    ok("lag hook: a lane is never reminded", "", lag_hook(k2, f"STATUS_BOARD_BY=lane python3 board.py --board {k2} note P1 x"))
+    ok("lag hook: silent while the Artifact tool is marked missing", "",
+       (k(k2, "published", "--unavailable"), lag_hook(k2))[1])
+    k(k2, "published")
+    ok("lag hook: silent once published", "", lag_hook(k2))
+    ok("lag hook: reads only the store's ends", ({"seq": 1}, None),
+       ({"seq": (bd.event_line(k2, last=False) or {}).get("seq")}, bd.event_line(tmp / "nowhere", last=True)))
+
+    # 3. unblock by ref closes that ref's open blocks and only those; an id on another ref is refused.
+    k3, _ = kboard("k3")
+    k(k3, "start", "P1.1")
+    k(k3, "block", "P1.1", "first", "--on", "ext:x")
+    k(k3, "block", "P1.1", "second", "--on", "owner:y")
+    k(k3, "block", "P1.2", "third", "--on", "ext:z")
+    k(k3, "block", "P1", "phase-wide", "--on", "ext:w")
+    rc, out, _ = k(k3, "--quiet", "unblock", "P1.1", "--note", "vendor shipped")
+    ok("unblock REF: closes both of its blocks, says so even with --quiet", (0, 2), (rc, out.count("closed B")))
+    has("unblock REF: names id, ref and what", "closed B1 on P1.1: first (vendor shipped)", out)
+    has("... and the second", "closed B2 on P1.1: second", out)
+    b3 = bd.load(k3)
+    ok("unblock REF: P1.2's and P1's blocks stay open", (None, None), (b3.blockers["B3"].manual, b3.blockers["B4"].manual))
+    seq = bd.read_log(k3).seq
+    rc, _, err = k(k3, "unblock", "B3", "--ref", "P1.1")
+    ok("unblock ID --ref OTHER: refused, says where the block is", (1, True), (rc, "B3 is on P1.2, not P1.1: third" in err))
+    rc, _, err = k(k3, "unblock", "P1.1")
+    ok("unblock REF with nothing open: refused", (1, True), (rc, "no open block on P1.1" in err))
+    rc, _, err = k(k3, "unblock", "B99")
+    ok("unblock of an unknown id: refused", (1, True), (rc, "no blocker B99" in err))
+    ok("refused unblocks wrote nothing", seq, bd.read_log(k3).seq)
+    rc, out, _ = k(k3, "unblock", "B3", "--ref", "P1.2")
+    ok("unblock ID --ref SAME: closes it", (0, True), (rc, "closed B3 on P1.2: third" in out))
+
+    # 4. Release conditions: --until-pr/--until-issue close on GitHub's word; done and land close their own.
+    k4, k4_page = kboard("k4")
+    k(k4, "set", "--repos", "iso=o/iso")
+    k(k4, "start", "P1.1")
+    rc, out, _ = k(k4, "block", "P1.1", "needs the fix", "--until-pr", "o/r#5")
+    ok("block --until-pr: no --on needed", 0, rc)
+    b4 = bd.load(k4)
+    ok("block --until-pr: the release condition is on the block",
+       ("ext:PR o/r#5 merges", "PR o/r#5 merges", "pr:o/r#5"),
+       (b4.blockers["B1"].target, b4.blockers["B1"].until, b4.blockers["B1"].until_ref))
+    k(k4, "block", "P1.1", "the issue", "--until-issue", "iso#9")
+    ok("block --until-issue: a repo key resolves through --repos", "issue:o/iso#9", bd.load(k4).blockers["B2"].until_ref)
+    k(k4, "block", "P1.2", "waits", "--on", "ext:vendor", "--until", "vendor ships 2.1")
+    has("block --until: the page shows the condition", "until vendor ships 2.1", k4_page.read_text(encoding="utf-8"))
+    for argv, message in ((["block", "P1.1", "x", "--until-pr", "nonsense"], "'nonsense' is not owner/repo#N"),
+                          (["block", "P1.1", "x", "--until-pr", "nokey#3"], "no repository for nokey#3"),
+                          (["block", "P1.1", "x", "--until-pr", "o/r#1", "--until-issue", "o/r#2"], "exclusive"),
+                          (["block", "P1.1", "x"], "needs --on TARGET")):
+        rc, _, err = k(k4, *argv)
+        has(f"block refused: {message}", message, err)
+    gh_item("o/r", 5, {"state": "closed", "closed_at": "2026-12-02T10:00:00Z",
+                       "pull_request": {"merged_at": "2026-12-02T10:00:00Z"}})
+    gh_item("o/iso", 9, {"state": "open"})
+    rc, out, _ = k(k4, "tick")
+    has("tick: closes the block whose PR merged", "closed B1 on P1.1: needs the fix (PR o/r#5 merged)", out)
+    b4 = bd.load(k4)
+    ok("tick: ... at the merge time, never before the block itself, and leaves the open issue's block alone",
+       (b4.blockers["B1"].since, "gh", None), (b4.blockers["B1"].manual.at, b4.blockers["B1"].manual.prov, b4.blockers["B2"].manual))
+    k(k4, "start", "P1.2")
+    rc, out, _ = k(k4, "done", "P1.2")
+    has("done closes the open blocks on its ref, with a note", "closed B3 on P1.2: waits (P1.2 done)", out)
+    k(k4, "block", "P1", "phase block", "--on", "ext:q")
+    rc, out, _ = k(k4, "land", "P1")
+    has("land closes the blocks on the phase ...", "closed B4 on P1: phase block (P1 landed)", out)
+    has("... and on its tasks", "closed B2 on P1.1: the issue (P1 landed)", out)
+    on_done = board_of(BASE + [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
+                               ("block", "P1.1", {"id": "B1", "on": "ext:x", "what": "w"}, "2026-12-01 09:30:00"),
+                               ("task.done", "P1.1", {}, "2026-12-01 10:00:00"),
+                               ("block", "P1.2", {"id": "B2", "on": "ext:y", "what": "w"}, "2026-12-01 10:00:00")])
+    ok("check: a block on a finished ref (S10), and one open past 12 h (S9) only when it is not",
+       [("S10", "B1 still open on P1.1 (P1.1 done) — board.py tick closes it")],
+       [(s.code, s.text) for s in bd.block_signals(on_done, t("2026-12-01 21:00:00"))])
+    ok("... S9 after 12 h", ["S10", "S9"], [s.code for s in bd.block_signals(on_done, t("2026-12-01 22:30:00"))])
+    ok("the hooks never speak of S8–S10", set(), {"S8", "S9", "S10"} & bd.HOOK_SIGNALS)
+
+    # 5. Follow-ups that track a PR or issue, through a cached gh that fails soft.
+    k5, _ = kboard("k5")
+    k(k5, "followup", "add", "fix the vendor bug", "--tracks", "o/r#7")
+    k(k5, "followup", "add", "offline one", "--tracks", "o/r#8")
+    k(k5, "published")
+    gh_item("o/r", 7, {"state": "closed", "closed_at": "2026-12-02T09:00:00Z"})
+    before_calls = len(gh_calls())
+    rc, out, _ = k(k5, "tick")
+    has("tick: closes the follow-up whose issue closed", "followup.close F1 o/r#7 closed", out)
+    ok("tick: an unanswered item says nothing", False, "o/r#8" in out)
+    b5 = bd.load(k5)
+    ok("follow-ups: F1 closed with a note, F2 open", ("o/r#7 closed", None), (b5.followups["F1"].note, b5.followups["F2"].closed))
+    ok("gh: one call per item", 2, len(gh_calls()) - before_calls)
+    k(k5, "published")
+    ok("tick: within the hour, no gh call and no output", ((0, ""), 2), (k(k5, "tick")[:2], len(gh_calls()) - before_calls))
+    kclock.tick(61)
+    k(k5, "tick")
+    ok("tick: after an hour the open item is asked again, the closed one never", ["repos/o/r/issues/8"],
+       gh_calls()[before_calls + 2:])
+    ok("the gh cache lives in the board dir", True, (k5 / "gh-cache.json").is_file())
+
+    # 6. park: idle, not running; work on it unparks it.
+    parked_rows = BASE + [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
+                          ("park", "P1", {"until": "08:00", "why": "night rule"}, "2026-12-01 10:00:00")]
+    pb = board_of(parked_rows, t("2026-12-01 12:00:00"))
+    ok("park: the phase and its running task read parked", ("parked", "parked"), (pb.phases["P1"].state, pb.tasks["P1.1"].state))
+    ok("park: its time is idle, not active", (3600.0, [(t("2026-12-01 10:00:00"), t("2026-12-01 12:00:00"))]),
+       (pb.phases["P1"].active, [(i.since, i.until) for i in pb.phases["P1"].parked_spans]))
+    for kind, ref in (("note", "P1"), ("task.done", "P1.1"), ("task.step", "P1.1")):
+        rows = parked_rows + [(kind, ref, {"text": "back", "step": "s"}, "2026-12-01 11:00:00")]
+        ub = board_of(rows, t("2026-12-01 12:00:00"))
+        ok(f"park: a {kind} on it unparks it", (None, t("2026-12-01 11:00:00")),
+           (bd.parked(ub.phases["P1"].parks), ub.phases["P1"].parks[0].end))
+    k6, k6_page = kboard("k6")
+    k(k6, "start", "P1.1")
+    rc, out, _ = k(k6, "park", "P1", "--until", "08:00", "--why", "night rule")
+    ok("park: logged", (0, True), (rc, "park P1 night rule" in out))
+    rc, _, err = k(k6, "park", "P1", "--why", "again")
+    ok("park: twice is refused", (1, True), (rc, "already" in err or "is parked since" in err))
+    rc, out, _ = k(k6, "status")
+    has("status: parked, distinct from running", "parked: P1 (until 08:00)", out)
+    ok("status: P1 is not running", False, "running: P1" in out)
+    html_text = k6_page.read_text(encoding="utf-8")
+    has("page: a Parked group", ">Parked <span", html_text)
+    has("page: the park's reason and time", "parked until 08:00 — night rule", html_text)
+    rc, _, _ = k(k6, "unpark", "P1")
+    ok("unpark: P1 runs again", (0, "running"), (rc, bd.derive(bd.load(k6), kclock.now).phases["P1"].state))
+    rc, _, err = k(k6, "unpark", "P1")
+    ok("unpark of a ref not parked: refused", (1, True), (rc, "is not parked" in err))
+    k(k6, "park", "P1.1", "--why", "owner asleep")
+    k(k6, "note", "P1.1", "picked up again")
+    ok("park: a note on the task unparks it", None, bd.parked(bd.load(k6).tasks["P1.1"].parks))
+    rc, _, err = k(k6, "park", "P2.9", "--why", "x")
+    ok("park: an unknown task is refused", (1, True), (rc, "no task P2.9" in err))
+
+    # 7. check: a step past max(6 h, 3x its phase's median finished step).
+    def stepped(hours: list[int], open_hours: int) -> list[str]:
+        rows = list(BASE) + [("task.start", "P1.1", {}, "2026-12-01 00:00:00")]
+        clock_at = t("2026-12-01 00:00:00")
+        for n, h in enumerate(hours):
+            rows.append(("task.step", "P1.1", {"step": f"s{n}", "title": f"s{n}"}, bd.when(clock_at)))
+            clock_at += datetime.timedelta(hours=h)
+            rows.append(("task.step-done", "P1.1", {"step": f"s{n}"}, bd.when(clock_at)))
+        rows.append(("task.step", "P1.1", {"step": "gate", "title": "Gate", "kind": "gate"}, bd.when(clock_at)))
+        sb = board_of(rows, clock_at + datetime.timedelta(hours=open_hours))
+        return [s.text for s in bd.overlong_steps(sb, clock_at + datetime.timedelta(hours=open_hours))]
+
+    ok("S8: 7 h past a 6 h floor (median 1 h)", ["P1.1 step gate running 7 h 00 m (limit 6.0 h) — step-done, or note why"],
+       stepped([1, 1, 1], 7))
+    ok("S8: 7 h is within 3x a 3 h median", [], stepped([3, 3, 3], 7))
+    ok("S8: 10 h is past 3x a 3 h median", 1, len(stepped([3, 3, 3], 10)))
+    ok("S8: two samples are no median: the 6 h floor holds", 1, len(stepped([3, 3], 7)))
+
+    os.environ["PATH"] = saved_path
 except StopIteration:
     pass
 finally:
@@ -1450,6 +1693,7 @@ finally:
 
 hooks = json.loads((HERE.parent.parent / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
 wanted = {("UserPromptSubmit", None, "prompt"), ("Stop", None, "stop"), ("PostToolUse", "Bash", "post-bash"),
+          ("PostToolUse", "Bash", "post-bash-publish"),
           ("PreToolUse", "Artifact", "pre-artifact"), ("PostToolUse", "Artifact", "post-artifact")}
 found = set()
 board_hooks = []
@@ -1461,7 +1705,7 @@ for event, groups in hooks.items():
                 found.add((event, group.get("matcher"), m.group(1)))
                 board_hooks.append(h["command"])
                 ok(f"hooks.json: {event} {m.group(1)} times out at 3 s", 3, h.get("timeout"))
-ok("hooks.json wires the five modes", wanted, found)
+ok("hooks.json wires the six modes", wanted, found)
 # The hooks fail open: no python3, no script, or any exception is a silent exit 0.
 bash = shutil.which("bash")
 if bash and os.name == "posix":

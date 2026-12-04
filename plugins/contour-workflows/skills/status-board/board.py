@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shlex
+import statistics
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
@@ -51,6 +52,13 @@ LINE_LIMIT = 4000
 ATTACH_HOURS = 24
 UNAVAILABLE_MINUTES = 60
 LONG_TASK_HOURS = 8
+LONG_STEP_HOURS = 6          # a step running longer than this, or 3x its phase's median step, is flagged
+LONG_STEP_FACTOR = 3
+LONG_STEP_SAMPLES = 3        # finished steps a phase needs before its median counts
+LONG_BLOCK_HOURS = 12        # an explicit block open longer than this is flagged
+GH_CACHE = "gh-cache.json"   # until-/tracks- lookups: one gh call per item and hour at most
+GH_CACHE_MINUTES = 60
+PUBLISH_LAG_MINUTES = 30     # the post-bash reminder: a page this far behind its newest event
 ACTIVE_HOURS = 24
 DEFAULT_SILENCE_MINUTES = 90
 NEW_ARTIFACT = '(new artifact; icon "checklist")'
@@ -439,6 +447,20 @@ class Idle:
 
 
 @dataclasses.dataclass
+class Park:
+    """A lane set aside on purpose (a night rule, a wait for the owner): its time counts as idle."""
+    since: datetime.datetime
+    until: str = ""
+    why: str = ""
+    end: datetime.datetime | None = None
+
+
+def parked(parks: list) -> Park | None:
+    """The park still in force, if any."""
+    return parks[-1] if parks and parks[-1].end is None else None
+
+
+@dataclasses.dataclass
 class Step:
     id: str
     title: str
@@ -466,6 +488,7 @@ class Task:
     commits: list = dataclasses.field(default_factory=list)
     notes: list = dataclasses.field(default_factory=list)
     idles: list = dataclasses.field(default_factory=list)
+    parks: list = dataclasses.field(default_factory=list)
     last_at: datetime.datetime | None = None
     # derived
     state: str = "queued"
@@ -497,9 +520,11 @@ class Phase:
     tasks: list = dataclasses.field(default_factory=list)  # task refs, plan order then extras
     notes: list = dataclasses.field(default_factory=list)
     idles: list = dataclasses.field(default_factory=list)
+    parks: list = dataclasses.field(default_factory=list)
     last_at: datetime.datetime | None = None
     # derived
     state: str = "queued"
+    parked_spans: list = dataclasses.field(default_factory=list)  # Idle spans of its own and its tasks' parks
     active: float = 0.0
     agent: float = 0.0
     estimated: float = 0.0
@@ -519,6 +544,8 @@ class Blocker:
     manual: Timed | None = None
     answer: str | None = None
     note: str | None = None
+    until: str | None = None      # the release condition, as the page shows it
+    until_ref: str | None = None  # "pr:owner/repo#N" | "issue:owner/repo#N": tick closes the block when met
     # derived
     cleared: datetime.datetime | None = None
     cleared_by: str | None = None
@@ -541,6 +568,7 @@ class FollowUp:
     phase: str | None = None
     closed: datetime.datetime | None = None
     note: str | None = None
+    tracks: str | None = None  # "owner/repo#N": tick closes it when that PR merges or the issue closes
 
 
 @dataclasses.dataclass
@@ -612,7 +640,7 @@ class Board:
 
 
 # The entities a cached fold holds, by name (the fold cache's tags).
-CACHE_TYPES: dict[str, type] = {cls.__name__: cls for cls in (Timed, Note, Idle, Step, Task, Phase, Blocker, Decision,
+CACHE_TYPES: dict[str, type] = {cls.__name__: cls for cls in (Timed, Note, Idle, Park, Step, Task, Phase, Blocker, Decision,
                                                                FollowUp, PullRequest, Gap, Board)}
 
 
@@ -829,7 +857,8 @@ def _idle(b: Board, e: dict, at, d: dict) -> None:
 
 def _block(b: Board, e: dict, at, d: dict) -> None:
     blocker_id = d.get("id") or f"B{len(b.blockers) + 1}"
-    b.blockers[blocker_id] = Blocker(blocker_id, e["ref"], d["on"], d.get("what", ""), at)
+    b.blockers[blocker_id] = Blocker(blocker_id, e["ref"], d["on"], d.get("what", ""), at,
+                                     until=d.get("until"), until_ref=d.get("until_ref"))
 
 
 def _unblock(b: Board, e: dict, at, d: dict) -> None:
@@ -867,7 +896,7 @@ def _decide(b: Board, e: dict, at, d: dict) -> None:
 
 def _followup_add(b: Board, e: dict, at, d: dict) -> None:
     followup_id = d.get("id") or f"F{len(b.followups) + 1}"
-    b.followups[followup_id] = FollowUp(followup_id, d.get("text", ""), at, d.get("phase"))
+    b.followups[followup_id] = FollowUp(followup_id, d.get("text", ""), at, d.get("phase"), tracks=d.get("tracks"))
 
 
 def _followup_close(b: Board, e: dict, at, d: dict) -> None:
@@ -875,6 +904,38 @@ def _followup_close(b: Board, e: dict, at, d: dict) -> None:
     if followup is not None:
         followup.closed = at
         followup.note = d.get("note")
+
+
+def parkable(b: Board, ref: str) -> Phase | Task | None:
+    return b.tasks.get(ref) if TASK_REF.match(ref) else b.phases.get(ref)
+
+
+def _park(b: Board, e: dict, at, d: dict) -> None:
+    owner = parkable(b, str(e.get("ref") or ""))
+    if owner is not None and parked(owner.parks) is None:
+        owner.parks.append(Park(at, d.get("until") or "", d.get("why") or ""))
+
+
+def _unpark(b: Board, e: dict, at, d: dict) -> None:
+    owner = parkable(b, str(e.get("ref") or ""))
+    current = parked(owner.parks) if owner is not None else None
+    if current is not None:
+        current.end = max(at, current.since)
+
+
+# Work logged on a parked ref (or its phase, or its tasks) ends the park: a lane that moves is not parked.
+UNPARKING_TYPES = frozenset({"task.start", "task.report", "task.fix", "task.done", "task.step", "task.step-done", "note"})
+
+
+def unpark_on_activity(b: Board, ref: str, at: datetime.datetime) -> None:
+    phase = b.phase_of(ref)
+    if phase is None:
+        return
+    related = [phase] + [b.tasks[r] for r in phase.tasks if r == ref or ref == phase.id]
+    for owner in related:
+        current = parked(owner.parks)
+        if current is not None:
+            current.end = max(at, current.since)
 
 
 def _gap(b: Board, e: dict, at, d: dict) -> None:
@@ -897,6 +958,7 @@ HANDLERS: dict[str, Callable] = {
     "note": _note, "idle": _idle, "block": _block, "unblock": _unblock, "answer": _answer,
     "pr.state": _pr_state, "decide": _decide, "followup.add": _followup_add,
     "followup.close": _followup_close, "import.unresolved": _gap, "import.ack": _gap_ack,
+    "park": _park, "unpark": _unpark,
     "undo": lambda *a: None,
 }
 
@@ -940,6 +1002,8 @@ def _fold(log: Log, name: str) -> Board:
             continue
         handler(b, e, at, e.get("data") or {})
         ref = e.get("ref")
+        if ref and e.get("type") in UNPARKING_TYPES:
+            unpark_on_activity(b, str(ref), at)
         if ref and e.get("type") != "undo":
             b.last_by_ref[str(ref)] = e["seq"]
         logged = stamp(e.get("logged"))
@@ -1271,6 +1335,11 @@ def derive(b: Board, now: datetime.datetime) -> Board:
             live_on.setdefault(holder, []).append(blocker)
     b.live_on = live_on
 
+    for phase in b.phases.values():
+        phase.parked_spans = [Idle(park.since, park.end or now, f"parked: {park.why}".rstrip(": "))
+                              for owner in [phase, *(b.tasks[r] for r in phase.tasks)] for park in owner.parks
+                              if (park.end or now) > park.since]
+
     for task in b.tasks.values():
         holes = []
         for blocker in blockers:
@@ -1284,9 +1353,12 @@ def derive(b: Board, now: datetime.datetime) -> Board:
         if task.start is not None and not task.dropped:
             end = task.end.at if task.end else now
             if end > task.start.at:
-                task.intervals = subtract((task.start.at, end), holes)
+                unblocked = subtract((task.start.at, end), holes)
                 task.blocked_seconds = (end - task.start.at).total_seconds() - sum(
-                    (e - s).total_seconds() for s, e in task.intervals)
+                    (e - s).total_seconds() for s, e in unblocked)
+                phase = b.phases.get(task.phase)
+                parks = [(p.since, p.end or now) for p in task.parks + (phase.parks if phase else [])]
+                task.intervals = [piece for span in unblocked for piece in subtract(span, parks)]  # parked time is idle
 
     for phase in b.phases.values():
         phase_live = live_on.get(phase.id, [])
@@ -1301,7 +1373,7 @@ def derive(b: Board, now: datetime.datetime) -> Board:
             elif own or (phase_live and task.start is None):
                 task.state = "blocked"
             elif task.start is not None:
-                task.state = "running"
+                task.state = "parked" if parked(task.parks) or parked(phase.parks) else "running"
             elif first_ready is None and not task.extra:
                 first_ready = task
                 task.state = "ready"
@@ -1349,11 +1421,15 @@ def phase_state(b: Board, phase: Phase, phase_live: list[Blocker]) -> str:
         return "landed"
     if phase.dropped:
         return "dropped"
+    if parked(phase.parks):
+        return "parked"
     # evidence of activity wins over an inferred block: a step outside the plan (a rebase) runs its
     # phase while the phase has had an event in the last ACTIVE_HOURS; a stale one says nothing
     recent = phase.last_at is not None and b.now is not None and b.now - phase.last_at <= datetime.timedelta(hours=ACTIVE_HOURS)
     if any(t.state == "running" and (recent or not t.extra) for t in tasks):
         return "running"
+    if any(t.state == "parked" for t in tasks):
+        return "parked"
     # extras (plan writing, pre-flight, rebases) make a phase run, never "started" (it may not be)
     started = any(t.start is not None or t.end is not None for t in tasks if not t.extra)
     remaining = [t for t in tasks if t.state not in ("done", "dropped") and not t.extra]
@@ -1809,7 +1885,10 @@ def cmd_done(ctx: Context, b: Board, args) -> list[dict]:
         data["note"] = args.note[:NOTE_LIMIT]
     if args.fix_rounds is not None:
         data["fix_rounds"] = args.fix_rounds
-    return [envelope("task.done", args.ref, data, ctx.now, at=check_at(ctx, b, args.ref), by=ctx.by)]
+    at = check_at(ctx, b, args.ref)
+    closed = open_blocks(b, ctx.now, lambda holder: holder == args.ref)
+    return [envelope("task.done", args.ref, data, ctx.now, at=at, by=ctx.by),
+            *(unblock_event(ctx, bl, f"{args.ref} done") for bl in closed)]
 
 
 def cmd_step(ctx: Context, b: Board, args) -> list[dict]:
@@ -1874,17 +1953,47 @@ def next_id(prefix: str, existing: Iterable[str]) -> str:
     return f"{prefix}{max(numbers, default=0) + 1}"
 
 
+# How a block names its release condition: the option, the until_ref kind, and how the page says it.
+UNTIL_OPTIONS = (("until_pr", "pr", "PR {key} merges"), ("until_issue", "issue", "issue {key} closes"))
+
+
 def cmd_block(ctx: Context, b: Board, args) -> list[dict]:
     require_phase(b, args.ref)
     if TASK_REF.match(args.ref) and args.ref not in b.tasks:
         raise Refused(f"no task {args.ref}")
-    kind, value = parse_target(args.on)
-    if not target_exists(b, args.on):
-        raise Refused(f"--on {args.on}: no such {kind}")
-    on = args.on if kind not in ("owner", "ext") else f"{kind}:{value}"
-    blocker_id = next_id("B", b.blockers)
-    return [envelope("block", args.ref, {"id": blocker_id, "on": on, "what": args.what[:NOTE_LIMIT]},
-                     ctx.now, at=check_at(ctx, b), by=ctx.by)]
+    given = [(kind, gh_item_key(b, getattr(args, option)), phrase)
+             for option, kind, phrase in UNTIL_OPTIONS if getattr(args, option)]
+    if len(given) > 1:
+        raise UsageError("--until-pr and --until-issue are exclusive")
+    until = args.until[:NOTE_LIMIT] if args.until else (given[0][2].format(key=given[0][1]) if given else None)
+    on_text = args.on or (f"ext:{until}" if until else None)
+    if on_text is None:
+        raise UsageError("block needs --on TARGET, --until-pr, --until-issue or --until")
+    kind, value = parse_target(on_text)
+    if not target_exists(b, on_text):
+        raise Refused(f"--on {on_text}: no such {kind}")
+    on = on_text if kind not in ("owner", "ext") else f"{kind}:{value}"
+    data = {"id": next_id("B", b.blockers), "on": on, "what": args.what[:NOTE_LIMIT]}
+    if until:
+        data["until"] = until
+    if given:
+        data["until_ref"] = f"{given[0][0]}:{given[0][1]}"
+    return [envelope("block", args.ref, data, ctx.now, at=check_at(ctx, b), by=ctx.by)]
+
+
+def open_blocks(b: Board, now: datetime.datetime, holds: Callable[[str], bool]) -> list[Blocker]:
+    """The explicit blocks still open (neither unblocked nor met) whose holder `holds` accepts."""
+    derive(b, now)
+    return [bl for bl in b.blockers.values() if bl.manual is None and bl.cleared is None and holds(bl.holder)]
+
+
+def unblock_event(ctx: Context, blocker: Blocker, note: str | None, at: datetime.datetime | None = None,
+                  prov: str | None = None) -> dict:
+    """An unblock that says what it closed: its holder and what it waited for ride along for the log line."""
+    data = {"holder": blocker.holder, "what": blocker.what}
+    if note:
+        data["note"] = note[:NOTE_LIMIT]
+    return envelope("unblock", blocker.id, data, ctx.now, at=max(at or ctx.now, blocker.since), by=ctx.by, prov=prov)
 
 
 def live_blocker(b: Board, blocker_id: str) -> Blocker:
@@ -1897,9 +2006,23 @@ def live_blocker(b: Board, blocker_id: str) -> Blocker:
 
 
 def cmd_unblock(ctx: Context, b: Board, args) -> list[dict]:
-    live_blocker(b, args.id)
-    data = {"note": args.note} if args.note else {}
-    return [envelope("unblock", args.id, data, ctx.now, at=check_at(ctx, b), by=ctx.by)]
+    """`unblock B23` closes that block; `unblock P6.16` every open block on P6.16 (not on its tasks). With
+    --ref, an id on another ref is refused: an opaque id typed wrong must not close someone else's block."""
+    at = check_at(ctx, b)
+    if args.id in b.blockers:
+        blocker = live_blocker(b, args.id)
+        if args.ref and blocker.holder != args.ref:
+            raise Refused(f"{args.id} is on {blocker.holder}, not {args.ref}: {blocker.what}")
+        chosen = [blocker]
+    elif b.phase_of(args.id) is not None:
+        if args.ref and args.ref != args.id:
+            raise Refused(f"unblock {args.id} --ref {args.ref}: the refs differ")
+        chosen = open_blocks(b, ctx.now, lambda holder: holder == args.id)
+        if not chosen:
+            raise Refused(f"no open block on {args.id}")
+    else:
+        raise Refused(f"no blocker {args.id}")
+    return [unblock_event(ctx, bl, args.note, at) for bl in chosen]
 
 
 def cmd_answer(ctx: Context, b: Board, args) -> list[dict]:
@@ -1918,7 +2041,10 @@ def cmd_land(ctx: Context, b: Board, args) -> list[dict]:
         data["pr"] = args.pr
     if ctx.commit:
         data["commit"] = ctx.commit
-    return [envelope("phase.land", phase.id, data, ctx.now, at=check_at(ctx, b), by=ctx.by)]
+    at = check_at(ctx, b)
+    closed = open_blocks(b, ctx.now, lambda holder: b.phase_of(holder) is phase)
+    return [envelope("phase.land", phase.id, data, ctx.now, at=at, by=ctx.by),
+            *(unblock_event(ctx, bl, f"{phase.id} landed") for bl in closed)]
 
 
 def cmd_drop(ctx: Context, b: Board, args) -> list[dict]:
@@ -1944,6 +2070,8 @@ def cmd_decide(ctx: Context, b: Board, args) -> list[dict]:
 def cmd_followup(ctx: Context, b: Board, args) -> list[dict]:
     if args.action == "add":
         data = {"id": next_id("F", b.followups), "text": args.text[:NOTE_LIMIT]}
+        if args.tracks:
+            data["tracks"] = gh_item_key(b, args.tracks)
         if args.phase:
             require_phase(b, args.phase)
             data["phase"] = args.phase
@@ -1955,6 +2083,42 @@ def cmd_followup(ctx: Context, b: Board, args) -> list[dict]:
         raise Refused(f"{args.text} was closed at {when(followup.closed)}")
     return [envelope("followup.close", args.text, {"note": args.note} if args.note else {}, ctx.now,
                      at=check_at(ctx, b), by=ctx.by)]
+
+
+def finished(b: Board, ref: str) -> str | None:
+    """Why `ref` can no longer be held or parked: its task done or dropped, its phase landed or dropped."""
+    task = b.tasks.get(ref)
+    if task is not None and (task.end is not None or task.dropped):
+        return f"{ref} {'done' if task.end else 'dropped'}"
+    phase = b.phase_of(ref)
+    if phase is not None and (phase.landed or phase.dropped):
+        return f"{phase.id} {'landed' if phase.landed else 'dropped'}"
+    return None
+
+
+def cmd_park(ctx: Context, b: Board, args) -> list[dict]:
+    require_phase(b, args.ref)
+    owner = parkable(b, args.ref)
+    if owner is None:
+        raise Refused(f"no task {args.ref}")
+    current = parked(owner.parks)
+    if current is not None:
+        raise Refused(f"{args.ref} is parked since {when(current.since)}")
+    done = finished(b, args.ref)
+    if done:
+        raise Refused(f"{done}: nothing to park")
+    data = {"why": args.why[:NOTE_LIMIT]}
+    if args.until:
+        data["until"] = args.until[:80]
+    return [envelope("park", args.ref, data, ctx.now, at=check_at(ctx, b), by=ctx.by)]
+
+
+def cmd_unpark(ctx: Context, b: Board, args) -> list[dict]:
+    require_phase(b, args.ref)
+    owner = parkable(b, args.ref)
+    if owner is None or parked(owner.parks) is None:
+        raise Refused(f"{args.ref} is not parked")
+    return [envelope("unpark", args.ref, {}, ctx.now, at=check_at(ctx, b), by=ctx.by)]
 
 
 def cmd_undo(ctx: Context, b: Board, args, log: Log) -> list[dict]:
@@ -1975,8 +2139,11 @@ def cmd_undo(ctx: Context, b: Board, args, log: Log) -> list[dict]:
 
 def summary_line(event: dict) -> str:
     data = event.get("data") or {}
+    if event["type"] == "unblock" and data.get("holder"):
+        return f"closed {event.get('ref')} on {data['holder']}: {str(data.get('what') or '')[:60]}" + (
+            f" ({data['note'][:60]})" if data.get("note") else "")
     bits = [event["type"], event.get("ref") or ""]
-    for key in ("id", "on", "title", "step", "text", "why", "what"):
+    for key in ("id", "on", "title", "step", "text", "why", "what", "note"):
         if data.get(key):
             bits.append(str(data[key])[:60])
             break
@@ -2239,6 +2406,126 @@ def cmd_sync(ctx: Context, b: Board, args) -> int:
 
 
 # =================================================================================================
+# Release conditions: PRs and issues that close a block or a follow-up (cached gh lookups)
+# =================================================================================================
+
+GH_ITEM = re.compile(r"^(?:([\w.-]+)/)?([\w.-]+)#(\d+)$")
+
+
+def gh_item_key(b: Board, text: str) -> str:
+    """'owner/repo#N', or 'key#N' through `set --repos`, as 'owner/repo#N'."""
+    m = GH_ITEM.match(text.strip())
+    if m is None:
+        raise Refused(f"'{text}' is not owner/repo#N")
+    slug = f"{m.group(1)}/{m.group(2)}" if m.group(1) else repo_slug(b, m.group(2))
+    if slug is None:
+        raise Refused(f"no repository for {text}; board.py set --repos {m.group(2)}=owner/repo")
+    return f"{slug}#{m.group(3)}"
+
+
+def gh_item_state(key: str) -> dict | None:
+    """What GitHub says of a PR or an issue (the issues API answers both): open, merged or closed, and
+    when. None when gh cannot answer (no gh, no network, no such item)."""
+    slug, _, number = key.rpartition("#")
+    data = gh_json(["api", f"repos/{slug}/issues/{number}"])
+    if not isinstance(data, dict) or "state" not in data:
+        return None
+    merged = (data.get("pull_request") or {}).get("merged_at")
+    if merged:
+        return {"state": "merged", "at": when(from_utc_iso(merged))}
+    if data.get("state") == "closed":
+        return {"state": "closed", "at": when(from_utc_iso(data.get("closed_at")))}
+    return {"state": "open"}
+
+
+def tracked_items(b: Board) -> set[str]:
+    """Every PR or issue an open block or an open follow-up waits for."""
+    items = {bl.until_ref.split(":", 1)[1] for bl in b.blockers.values() if bl.until_ref and bl.manual is None}
+    return items | {f.tracks for f in b.followups.values() if f.tracks and not f.closed}
+
+
+def lookup_items(board_dir: Path, keys: Iterable[str], now: datetime.datetime) -> dict[str, dict]:
+    """GitHub's answer for each key, asked at most once an hour per key (cached in the board dir). A failed
+    read keeps what was known and waits its hour too: no network is no change and no noise."""
+    cache = read_json(board_dir / GH_CACHE, {})
+    asked = False
+    for key in sorted(keys):
+        entry = cache.get(key) if isinstance(cache.get(key), dict) else {}
+        checked = stamp(entry.get("checked"))
+        if checked is not None and (now - checked).total_seconds() < GH_CACHE_MINUTES * 60:
+            continue
+        answer = gh_item_state(key)
+        cache[key] = {**entry, **(answer or {}), "checked": when(now)}
+        asked = True
+    if asked:
+        with contextlib.suppress(OSError):
+            write_json(board_dir / GH_CACHE, cache)
+    return {key: cache.get(key) or {} for key in keys}
+
+
+def closure_events(ctx: Context, b: Board, answers: dict[str, dict]) -> list[dict]:
+    """What a tick closes: blocks whose PR merged or issue closed, blocks whose holder finished, and
+    follow-ups whose PR or issue is done. Each event carries a note that says why."""
+    events = []
+    for bl in open_blocks(b, ctx.now, lambda holder: True):
+        kind, _, key = (bl.until_ref or "").partition(":")
+        answer = answers.get(key) or {}
+        met = answer.get("state") == "merged" if kind == "pr" else answer.get("state") in ("merged", "closed")
+        if bl.until_ref and met:
+            noun = "PR" if kind == "pr" else "issue"
+            events.append(unblock_event(ctx, bl, f"{noun} {key} {answer['state']}",
+                                        at=min(stamp(answer.get("at")) or ctx.now, ctx.now), prov="gh"))
+            continue
+        done = finished(b, bl.holder)
+        if done:
+            events.append(unblock_event(ctx, bl, done))
+    for followup in b.followups.values():
+        answer = answers.get(followup.tracks or "") or {}
+        if followup.tracks and not followup.closed and answer.get("state") in ("merged", "closed"):
+            at = max(min(stamp(answer.get("at")) or ctx.now, ctx.now), followup.at)
+            events.append(envelope("followup.close", followup.id, {"note": f"{followup.tracks} {answer['state']}"},
+                                   ctx.now, at=at, by=ctx.by, prov="gh"))
+    return events
+
+
+def cmd_tick(ctx: Context, args) -> int:
+    """The one periodic check-in: sync, the closures, check and render. Silent when the board is current
+    and the page published; otherwise one line, exit 2 when a publish is due and 1 for anything else."""
+    name = ctx.board_dir.name
+    before = fold(read_log(ctx.board_dir), name)
+    fetched = fetch_gh(before)  # the network, outside the lock (design §5); a failed read is no news
+    answers = lookup_items(ctx.board_dir, tracked_items(before), ctx.now)
+    with locked(ctx.board_dir):
+        log = read_log(ctx.board_dir)
+        b = fold(log, name)
+        state = read_json(ctx.board_dir / SYNC, {})
+        events, problems = sync_ledgers(ctx, b, state)
+        events += gh_events(ctx, b, fetched)[0]
+        events = append(ctx.board_dir, log, events)
+        state["at"] = when(ctx.now)
+        write_json(ctx.board_dir / SYNC, state)
+        log = read_log(ctx.board_dir)
+        events += append(ctx.board_dir, log, closure_events(ctx, fold(log, name), answers))
+        publish = read_json(ctx.board_dir / PUBLISH, {})
+        if not publish.get("out"):
+            publish["out"] = str(ctx.board_dir / DEFAULT_PAGE)
+            write_json(ctx.board_dir / PUBLISH, publish)
+    b = load(ctx.board_dir)
+    render_to(ctx.board_dir, b, Path(publish["out"]), ctx.now)
+    sigs = signals(ctx.board_dir, b, ctx.now)
+    tool_missing = any(s.code == "S7" for s in sigs)
+    due = publish_line(ctx.board_dir, b) if not tool_missing else None
+    parts = [f"{len(events)} new: " + "; ".join(summary_line(e) for e in events[:3])
+             + (f" +{len(events) - 3}" if len(events) > 3 else "")] if events else []
+    parts += [s.text for s in sigs if s.code != "S1"] + problems
+    if due is None and not parts:
+        return 0
+    line = " · ".join(([due] if due else []) + parts[:5])
+    ctx.out(f"status-board: {line}")
+    return 2 if due else 1
+
+
+# =================================================================================================
 # Check and the hooks (design §7)
 # =================================================================================================
 
@@ -2298,6 +2585,7 @@ def signals(board_dir: Path, b: Board, now: datetime.datetime, *, with_git: bool
         last = task.last_at or (task.start.at if task.start else None)
         if task.state == "running" and last and (now - last).total_seconds() >= LONG_TASK_HOURS * 3600:
             out.append(Signal("S5", "warn", f"{task.ref} running {duration((now - last).total_seconds())} with no event"))
+    out += overlong_steps(b, now) + block_signals(b, now)
     if with_git:
         branches = {p.branch: p for p in b.phases.values() if p.branch and not p.landed and not p.dropped}
         if branches:
@@ -2310,6 +2598,45 @@ def signals(board_dir: Path, b: Board, now: datetime.datetime, *, with_git: bool
                 if phase and moved and phase.last_at and moved > phase.last_at:
                     out.append(Signal("S6", "warn", f"{phase.id}'s branch moved at {moved:%m-%d %H:%M}, after its last event"))
     return out
+
+
+def overlong_steps(b: Board, now: datetime.datetime) -> list[Signal]:
+    """S8: a step running past max(6 h, 3x the median of its phase's finished steps, given 3 of them)."""
+    out = []
+    for phase in b.phases.values():
+        steps = [step for ref in phase.tasks for step in b.tasks[ref].steps.values()]
+        finished_steps = [(s.end - s.start).total_seconds() for s in steps if s.end is not None]
+        limit = LONG_STEP_HOURS * 3600.0
+        if len(finished_steps) >= LONG_STEP_SAMPLES:
+            limit = max(limit, LONG_STEP_FACTOR * statistics.median(finished_steps))
+        for ref in phase.tasks:
+            task = b.tasks[ref]
+            for step in task.steps.values():
+                running = (now - step.start).total_seconds()
+                if task.state == "running" and step.end is None and running > limit:
+                    out.append(Signal("S8", "warn", f"{ref} step {step.id} running {duration(running)} "
+                                                    f"(limit {short_hours(limit)}) — step-done, or note why"))
+    return out
+
+
+def block_signals(b: Board, now: datetime.datetime) -> list[Signal]:
+    """S9: an explicit block open past LONG_BLOCK_HOURS. S10: a block on a ref that is already finished."""
+    out = []
+    for bl in b.blockers.values():
+        if bl.manual is not None or bl.cleared is not None:
+            continue
+        done = finished(b, bl.holder)
+        open_for = (now - bl.since).total_seconds()
+        if done:
+            out.append(Signal("S10", "warn", f"{bl.id} still open on {bl.holder} ({done}) — board.py tick closes it"))
+        elif open_for > LONG_BLOCK_HOURS * 3600:
+            until = f", until {bl.until}" if bl.until else ""
+            out.append(Signal("S9", "warn", f"{bl.id} on {bl.holder} open {duration(open_for)}{until} — still true?"))
+    return out
+
+
+# The signals the hooks speak of; the rest (S8–S10) are for `check` and `tick`, never a turn's end.
+HOOK_SIGNALS = frozenset({"S1", "S2", "S3", "S4", "S5", "S6", "S7"})
 
 
 def check_line(board_dir: Path, sigs: list[Signal], b: Board) -> str:
@@ -2732,7 +3059,7 @@ def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out)
     if session is None or (session != owner and (owner or session != stand_in(env, board_dir))):
         return
     b = load(board_dir)
-    sigs = signals(board_dir, b, now, with_git=(mode != "stop"))
+    sigs = [s for s in signals(board_dir, b, now, with_git=(mode != "stop")) if s.code in HOOK_SIGNALS]
     if not sigs:
         return
     line = check_line(board_dir, sigs, b)
@@ -2744,8 +3071,65 @@ def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out)
         out(json.dumps({"systemMessage": line}))
 
 
+def event_line(board_dir: Path, last: bool) -> dict | None:
+    """The store's first or last complete event, read from its head or tail only (the hooks stay fast)."""
+    try:
+        with (board_dir / EVENTS).open("rb") as f:
+            if last:
+                f.seek(max(0, f.seek(0, os.SEEK_END) - LINE_LIMIT * 2))
+            lines = f.read(LINE_LIMIT * 2).split(b"\n")[:-1]  # what follows the last newline is still in flight
+    except OSError:
+        return None
+    for raw in reversed(lines) if last else lines[:1]:
+        with contextlib.suppress(ValueError):
+            event = json.loads(raw)
+            if isinstance(event, dict):
+                return event
+    return None
+
+
+def publish_lag_line(board_dir: Path, now: datetime.datetime) -> str | None:
+    """'status board page is N min behind its events: publish PATH → URL' when unpublished events exist and the
+    published page is over PUBLISH_LAG_MINUTES older than the newest one; None otherwise. Reads publish.json
+    and the store's first and last lines only."""
+    publish = read_json(board_dir / PUBLISH, {})
+    unavailable = stamp(publish.get("unavailable_until"))
+    if not publish.get("out") or is_local(publish) or (unavailable is not None and unavailable > now):
+        return None
+    newest = event_line(board_dir, last=True)
+    if newest is None or int(newest.get("seq") or 0) <= int(publish.get("published_seq") or 0):
+        return None
+    page_at = stamp(publish.get("at")) or stamp((event_line(board_dir, last=False) or {}).get("logged"))
+    newest_at = stamp(newest.get("logged"))
+    if page_at is None or newest_at is None:
+        return None
+    lag = (newest_at - page_at).total_seconds() / 60
+    if lag <= PUBLISH_LAG_MINUTES:
+        return None
+    return f"status board page is {int(lag)} min behind its events: publish {publish['out']} → {publish.get('url') or NEW_ARTIFACT}"
+
+
+def hook_post_bash_publish(payload: dict, env: dict, now: datetime.datetime, out) -> None:
+    """One reminder line after a board.py command while the published page lags its events. Never for a lane."""
+    command = (payload.get("tool_input") or {}).get("command") or ""
+    if "board.py" not in command or tool_failed(payload):
+        return
+    cwd = Path(payload.get("cwd") or os.getcwd())
+    for invocation in board_invocations(command):
+        if (invocation.assignments.get("STATUS_BOARD_BY") or env.get("STATUS_BOARD_BY")) == "lane":
+            return
+        board_dir = board_of_invocation(invocation, cwd, env)
+        if board_dir is None:
+            continue
+        line = publish_lag_line(board_dir, now)
+        if line:
+            out(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}}))
+        return
+
+
 HOOKS: dict[str, Callable] = {
     "post-bash": hook_post_bash,
+    "post-bash-publish": hook_post_bash_publish,
     "pre-artifact": hook_pre_artifact,
     "post-artifact": hook_post_artifact,
     "prompt": lambda payload, env, now, out: hook_check("prompt", payload, env, now, out),
@@ -2798,7 +3182,7 @@ def cmd_status(ctx: Context, b: Board, args) -> int:
         done, total = counts(b, phase)
         ctx.out(f"{phase.id} {phase.name}: {phase.state} {done}/{total} · active {short_hours(phase.active)}")
         for task in (b.tasks[r] for r in phase.tasks):
-            if task.state in ("running", "blocked", "ready"):
+            if task.state in ("running", "blocked", "ready", "parked"):
                 ctx.out(f"  {task.ref} {task.state}: {task.title}")
         return 0
     landed = sum(1 for p in phases if p.landed)
@@ -2814,6 +3198,9 @@ def cmd_status(ctx: Context, b: Board, args) -> int:
     for state in ("running", "blocked", "ready"):
         if by_state.get(state):
             ctx.out(f"{state}: {' '.join(by_state[state])}")
+    if by_state.get("parked"):
+        parks = [(pid, parked(b.phases[pid].parks)) for pid in by_state["parked"]]
+        ctx.out("parked: " + " ".join(f"{pid} (until {park.until})" if park and park.until else pid for pid, park in parks))
     owner = [bl for bl in b.all_blockers if bl.cleared is None and bl.target.startswith("owner:")]
     if owner:
         ctx.out("waiting on you: " + "; ".join(f"{bl.id} {bl.target[6:]} ({bl.holder})" for bl in owner))
@@ -2933,9 +3320,13 @@ def build_parser() -> argparse.ArgumentParser:
     c = cmd("block", "a blocker: --on P7 | P8.F1 | pr:repo#n | ci:ID | owner:TEXT | ext:TEXT")
     c.add_argument("ref")
     c.add_argument("what")
-    c.add_argument("--on", required=True)
-    c = cmd("unblock", "clear an owner, ext or wrong blocker")
-    c.add_argument("id")
+    c.add_argument("--on")
+    c.add_argument("--until-pr", metavar="OWNER/REPO#N", help="tick closes the block when this PR merges")
+    c.add_argument("--until-issue", metavar="OWNER/REPO#N", help="tick closes the block when this issue closes")
+    c.add_argument("--until", metavar="TEXT", help="the release condition, shown on the page")
+    c = cmd("unblock", "close a block by id (B23), or every open block on a ref (P6.16)")
+    c.add_argument("id", metavar="ID|REF")
+    c.add_argument("--ref", help="refuse unless the block is on this ref")
     c.add_argument("--note")
     c = cmd("answer", "answer an owner blocker")
     c.add_argument("id")
@@ -2955,6 +3346,13 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("text", help="the text (add) or F<n> (close)")
     c.add_argument("--phase")
     c.add_argument("--note")
+    c.add_argument("--tracks", metavar="OWNER/REPO#N", help="tick closes it when this PR merges or issue closes")
+    c = cmd("park", "set a phase or task aside (a night rule): idle, not running")
+    c.add_argument("ref")
+    c.add_argument("--until", help="when it resumes, e.g. 08:00")
+    c.add_argument("--why", required=True)
+    c = cmd("unpark", "resume a parked phase or task (start, done and note do this too)")
+    c.add_argument("ref")
     c = cmd("undo", "retract an event")
     c.add_argument("seq", type=int)
     c.add_argument("why")
@@ -2962,7 +3360,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--ledgers", action="store_true")
     c.add_argument("--gh", action="store_true")
     c.add_argument("--dry-run", action="store_true")
-    c = cmd("status", "six lines: where the run stands")
+    c = cmd("tick", "the periodic check-in: sync, auto-closures, check, render; silent when nothing is due")
+    c = cmd("status", "a few lines: where the run stands")
     c.add_argument("phase", nargs="?")
     c.add_argument("--markdown", action="store_true", help="the board as a Markdown checklist, for a chat reply")
     c = cmd("graph", "waits-on and unblocks")
@@ -3005,12 +3404,13 @@ EVENT_COMMANDS: dict[str, Callable] = {
     "start": cmd_start, "report": cmd_report, "fix": cmd_fix, "done": cmd_done, "step": cmd_step,
     "step-done": cmd_step_done, "commits": cmd_commits, "note": cmd_note, "idle": cmd_idle,
     "block": cmd_block, "unblock": cmd_unblock, "answer": cmd_answer, "land": cmd_land,
-    "drop": cmd_drop, "decide": cmd_decide, "followup": cmd_followup,
+    "drop": cmd_drop, "decide": cmd_decide, "followup": cmd_followup, "park": cmd_park, "unpark": cmd_unpark,
 }
 LANE_COMMANDS = frozenset({"note", "block"})  # owner ruling 2: lanes may only note and block
 # The other commands that write the store or its publish state, and when they do; a lane runs none of them.
 WRITING_COMMANDS: dict[str, Callable] = {
     "undo": lambda args: True,
+    "tick": lambda args: True,
     "sync": lambda args: not args.dry_run,
     "import": lambda args: not args.dry_run or args.ack is not None,
     "published": lambda args: True,
@@ -3111,7 +3511,7 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
                 b = fold(log, board_dir.name)
                 events = append(board_dir, log, EVENT_COMMANDS[command](ctx, b, args))
             for event in events:
-                if not ctx.quiet:
+                if not ctx.quiet or event["type"] == "unblock":  # what an unblock closed is always said
                     out(f"{event['seq']} {event['at']} {summary_line(event)}")
             if events:
                 auto_render(ctx)
@@ -3129,6 +3529,8 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
             return rc
         if command == "check":
             return cmd_check(ctx, args, stdin)
+        if command == "tick":
+            return cmd_tick(ctx, args)
         log = read_log(board_dir)
         for problem in log.problems:
             err(f"warning: {problem}")
