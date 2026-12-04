@@ -844,35 +844,49 @@ def render(b: bd.Board, now: datetime.datetime) -> str:
 
 
 # =================================================================================================
-# The offline page: a Markdown checklist (render --local, status --markdown)
+# The offline page: a Markdown status list (render --local, status --markdown)
 # =================================================================================================
 
 MARKDOWN_DECISIONS = 10
 
+# One leading emoji per task, phase and follow-up instead of a checkbox, so "in progress" shows at a
+# glance. Every derived state maps to one; "waiting" (a phase held before it started) reads as not started.
+MARKDOWN_STATE = {"done": "✅", "landed": "✅", "running": "🔄", "blocked": "⛔", "ready": "🟢", "parked": "⏸️",
+                  "queued": "⬜", "waiting": "⬜", "dropped": "🗑️"}
+MARKDOWN_LEGEND = "✅ done · 🔄 running · ⛔ blocked · 🟢 ready · ⏸️ parked · ⬜ not started · 🗑️ dropped"
+MARKDOWN_OWNER = "👉"
+
+
+def _md_why(b: bd.Board, ref: str) -> str | None:
+    why = [bl.what for bl in b.all_blockers if bl.cleared is None and bl.holder == ref]
+    return why[0] if why else None
+
 
 def _md_task(b: bd.Board, task: bd.Task) -> str:
     title = task.title or task.id
+    icon = MARKDOWN_STATE.get(task.state, "⬜")
     if task.state == "dropped":
-        return f"  - [x] ~~{task.ref} {title}~~ — dropped"
-    line = f"  - [{'x' if task.state == 'done' else ' '}] {task.ref} {title}"
-    if task.state in ("running", "ready"):
-        line += f" — {task.state}"
-    elif task.state == "blocked":
-        why = [bl.what for bl in b.all_blockers if bl.cleared is None and bl.holder == task.ref]
-        line += " — blocked" + (f": {why[0]}" if why else "")
-    return line
+        return f"  - {icon} ~~{task.ref} {title}~~"
+    line = f"  - {icon} {task.ref} {title}"
+    why = _md_why(b, task.ref) if task.state == "blocked" else None
+    return line + (f" — {why}" if why else "")
 
 
 def _md_phase(b: bd.Board, phase: bd.Phase) -> list[str]:
     done, total = bd.counts(b, phase)
-    head = f"- [{'x' if phase.landed else ' '}] {phase.id} {phase.name}"
+    state = "landed" if phase.landed else phase.state
+    head = f"- {MARKDOWN_STATE.get(state, '⬜')} {phase.id} {phase.name}"
     if phase.landed:
         head += " — landed" + (f" ({phase.land_pr})" if phase.land_pr else "")
     else:
-        head += f" — {phase.state}" + (f", {done}/{total}" if total else "")
-        why = [bl.what for bl in b.all_blockers if bl.cleared is None and bl.holder == phase.id]
-        if phase.state == "blocked" and why:
-            head += f": {why[0]}"
+        detail = "waiting" if phase.state == "waiting" else ""
+        if total:
+            detail += (", " if detail else "") + f"{done}/{total}"
+        why = _md_why(b, phase.id) if phase.state in ("blocked", "waiting") else None
+        if why:
+            detail += (": " if detail else "") + why
+        if detail:
+            head += f" — {detail}"
     lines = [head]
     note = bd.newest_note(phase)
     if note and not phase.landed:
@@ -883,7 +897,7 @@ def _md_phase(b: bd.Board, phase: bd.Phase) -> list[str]:
 
 
 def render_markdown(b: bd.Board, now: datetime.datetime) -> str:
-    """The board as a Markdown checklist: `- [x]` done, `- [ ]` not done. Derives it at `now` first."""
+    """The board as a Markdown list, one state emoji per item (MARKDOWN_LEGEND). Derives it at `now` first."""
     bd.derive(b, now)
     ordered = sorted(b.phases.values(), key=lambda p: (p.order if p.order is not None else 10**6, list(b.phases).index(p.id)))
     phases = [p for p in ordered if not p.dropped]
@@ -893,20 +907,21 @@ def render_markdown(b: bd.Board, now: datetime.datetime) -> str:
         d, t = bd.counts(b, p)
         done, total = done + d, total + t
     out = [f"# {b.title or b.name}", "",
-           f"{landed}/{len(phases)} phases landed · {done}/{total} tasks · updated {now:%Y-%m-%d %H:%M} (seq {b.seq})"]
+           f"{landed}/{len(phases)} phases landed · {done}/{total} tasks · updated {now:%Y-%m-%d %H:%M} (seq {b.seq})", "",
+           MARKDOWN_LEGEND]
     if b.summary:
         out += ["", b.summary]
     owner = [bl for bl in b.all_blockers if bl.cleared is None and bl.target.startswith("owner:")]
     if owner:
         out += ["", "## Waiting on you", ""]
-        out += [f"- [ ] {bl.id} {bl.target[len('owner:'):]} ({bl.holder})" for bl in owner]
+        out += [f"- {MARKDOWN_OWNER} {bl.id} {bl.target[len('owner:'):]} ({bl.holder})" for bl in owner]
     out += ["", "## Phases", ""]
     for p in phases:
         out += _md_phase(b, p)
     followups = list(b.followups.values())
     if followups:
         out += ["", "## Follow-ups", ""]
-        out += [f"- [{'x' if f.closed else ' '}] {f.id} {f.text}" + (f" ({f.phase})" if f.phase else "") for f in followups]
+        out += [f"- {'✅' if f.closed else '⬜'} {f.id} {f.text}" + (f" ({f.phase})" if f.phase else "") for f in followups]
     if b.decisions:
         out += ["", "## Decisions", ""]
         out += [f"- {d.at:%Y-%m-%d %H:%M} {d.text} ({d.by})" for d in b.decisions[-MARKDOWN_DECISIONS:]]
