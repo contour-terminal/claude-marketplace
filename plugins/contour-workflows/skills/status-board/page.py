@@ -821,3 +821,73 @@ def render(b: bd.Board, now: datetime.datetime) -> str:
             f'<meta name="board-schema" content="{bd.SCHEMA}">\n<title>{e(title)}</title>\n'
             f'<meta name="description" content="{e(b.summary or b.title)}">\n'
             f'<style>\n{THEME}{LAYOUT}</style>\n</head>\n<body>\n<div class="page">\n{body_html}\n</div>\n{script}\n</body>\n</html>\n')
+
+
+# =================================================================================================
+# The offline page: a Markdown checklist (render --local, status --markdown)
+# =================================================================================================
+
+MARKDOWN_DECISIONS = 10
+
+
+def _md_task(b: bd.Board, task: bd.Task) -> str:
+    title = task.title or task.id
+    if task.state == "dropped":
+        return f"  - [x] ~~{task.ref} {title}~~ — dropped"
+    line = f"  - [{'x' if task.state == 'done' else ' '}] {task.ref} {title}"
+    if task.state in ("running", "ready"):
+        line += f" — {task.state}"
+    elif task.state == "blocked":
+        why = [bl.what for bl in b.all_blockers if bl.cleared is None and bl.holder == task.ref]
+        line += " — blocked" + (f": {why[0]}" if why else "")
+    return line
+
+
+def _md_phase(b: bd.Board, phase: bd.Phase) -> list[str]:
+    done, total = bd.counts(b, phase)
+    head = f"- [{'x' if phase.landed else ' '}] {phase.id} {phase.name}"
+    if phase.landed:
+        head += " — landed" + (f" ({phase.land_pr})" if phase.land_pr else "")
+    else:
+        head += f" — {phase.state}" + (f", {done}/{total}" if total else "")
+        why = [bl.what for bl in b.all_blockers if bl.cleared is None and bl.holder == phase.id]
+        if phase.state == "blocked" and why:
+            head += f": {why[0]}"
+    lines = [head]
+    note = bd.newest_note(phase)
+    if note and not phase.landed:
+        lines.append(f"  - _{note.text}_")
+    if not phase.landed:
+        lines.extend(_md_task(b, b.tasks[ref]) for ref in phase.tasks)
+    return lines
+
+
+def render_markdown(b: bd.Board, now: datetime.datetime) -> str:
+    """The board as a Markdown checklist: `- [x]` done, `- [ ]` not done. Derives it at `now` first."""
+    bd.derive(b, now)
+    ordered = sorted(b.phases.values(), key=lambda p: (p.order if p.order is not None else 10**6, list(b.phases).index(p.id)))
+    phases = [p for p in ordered if not p.dropped]
+    landed = sum(1 for p in phases if p.landed)
+    done = total = 0
+    for p in phases:
+        d, t = bd.counts(b, p)
+        done, total = done + d, total + t
+    out = [f"# {b.title or b.name}", "",
+           f"{landed}/{len(phases)} phases landed · {done}/{total} tasks · updated {now:%Y-%m-%d %H:%M} (seq {b.seq})"]
+    if b.summary:
+        out += ["", b.summary]
+    owner = [bl for bl in b.all_blockers if bl.cleared is None and bl.target.startswith("owner:")]
+    if owner:
+        out += ["", "## Waiting on you", ""]
+        out += [f"- [ ] {bl.id} {bl.target[len('owner:'):]} ({bl.holder})" for bl in owner]
+    out += ["", "## Phases", ""]
+    for p in phases:
+        out += _md_phase(b, p)
+    followups = list(b.followups.values())
+    if followups:
+        out += ["", "## Follow-ups", ""]
+        out += [f"- [{'x' if f.closed else ' '}] {f.id} {f.text}" + (f" ({f.phase})" if f.phase else "") for f in followups]
+    if b.decisions:
+        out += ["", "## Decisions", ""]
+        out += [f"- {d.at:%Y-%m-%d %H:%M} {d.text} ({d.by})" for d in b.decisions[-MARKDOWN_DECISIONS:]]
+    return "\n".join(out) + "\n"

@@ -45,6 +45,7 @@ SYNC = "sync.json"
 STATE = "state.json"
 BOARDS = "boards.json"
 DEFAULT_PAGE = "board.html"
+LOCAL_MODE = "local"
 NOTE_LIMIT = 600
 LINE_LIMIT = 4000
 ATTACH_HOURS = 24
@@ -1996,24 +1997,39 @@ def page_meta(path: Path) -> dict:
     return dict(re.findall(r'<meta name="board-(\w+)" content="([^"]*)"', head))
 
 
+def is_local(publish: dict) -> bool:
+    """An offline board: its page is a local Markdown file, and writing it is the publish."""
+    return publish.get("mode") == LOCAL_MODE
+
+
 def publish_line(board_dir: Path, b: Board) -> str | None:
-    """'publish: PATH → URL (seq N)' while the page lags the data; None when it does not."""
+    """'publish: PATH → URL (seq N)' while the page lags the data; None when it does not (or is local)."""
     publish = read_json(board_dir / PUBLISH, {})
     out = publish.get("out")
-    if not out or publish.get("published_hash") == b.hash:
+    if not out or is_local(publish) or publish.get("published_hash") == b.hash:
         return None
     target = publish.get("url") or NEW_ARTIFACT
     return f"publish: {out} → {target} (seq {b.seq})"
 
 
 def render_to(board_dir: Path, b: Board, out: Path, now: datetime.datetime) -> int:
+    """Write the page: HTML for the artifact, or — on a local board — the Markdown checklist, which is
+    recorded as published at once (there is nothing else to publish it to)."""
     import page  # noqa: PLC0415  (the renderer loads only when a page is written)
-    html = page.render(b, now)
+    local = is_local(read_json(board_dir / PUBLISH, {}))
+    text = page.render_markdown(b, now) if local else page.render(b, now)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
-    tmp.write_text(html, encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, out)
-    return len(html.encode())
+    if local:
+        record_publish(board_dir, out, None, now, meta={"hash": b.hash, "seq": str(b.seq)})
+    return len(text.encode())
+
+
+def local_line(board_dir: Path, b: Board) -> str | None:
+    publish = read_json(board_dir / PUBLISH, {})
+    return f"local: {publish.get('out')} (seq {b.seq})" if is_local(publish) and publish.get("out") else None
 
 
 def record_publish(board_dir: Path, path: Path, url: str | None, now: datetime.datetime, *,
@@ -2771,6 +2787,10 @@ def cmd_check(ctx: Context, args, stdin) -> int:
 
 
 def cmd_status(ctx: Context, b: Board, args) -> int:
+    if args.markdown:
+        import page  # noqa: PLC0415
+        ctx.out(page.render_markdown(b, ctx.now).rstrip("\n"))
+        return 0
     derive(b, ctx.now)
     phases = [p for p in b.phases.values() if not p.dropped]
     if args.phase:
@@ -2944,6 +2964,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--dry-run", action="store_true")
     c = cmd("status", "six lines: where the run stands")
     c.add_argument("phase", nargs="?")
+    c.add_argument("--markdown", action="store_true", help="the board as a Markdown checklist, for a chat reply")
     c = cmd("graph", "waits-on and unblocks")
     c.add_argument("phase", nargs="?")
     c = cmd("log", "the events")
@@ -2952,6 +2973,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--type", help="only events of this type, e.g. decide")
     c = cmd("render", "write the page")
     c.add_argument("--out")
+    c.add_argument("--local", action="store_true", help="offline: a Markdown checklist in a local file, no artifact")
     c = cmd("published", "record a publish (the PostToolUse hook does this)")
     c.add_argument("--url")
     c.add_argument("--path")
@@ -3007,7 +3029,7 @@ def auto_render(ctx: Context) -> None:
     b = load(ctx.board_dir)
     if out:
         render_to(ctx.board_dir, b, Path(out), ctx.now)
-    line = publish_line(ctx.board_dir, b)
+    line = publish_line(ctx.board_dir, b) or local_line(ctx.board_dir, b)
     if line:
         ctx.out(line)
 
@@ -3121,14 +3143,20 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
         if command == "render":
             publish = read_json(board_dir / PUBLISH, {})
             target = Path(args.out).expanduser().resolve() if args.out else Path(publish.get("out") or board_dir / DEFAULT_PAGE)
-            size = render_to(board_dir, b, target, now)
-            if args.out or not publish.get("out"):
+            # --local makes the board offline; a render with --out and without it returns to the artifact
+            mode = LOCAL_MODE if args.local else (None if args.out else publish.get("mode"))
+            if args.out or args.local or not publish.get("out") or mode != publish.get("mode"):
                 with locked(board_dir):
                     publish = read_json(board_dir / PUBLISH, {})
                     publish["out"] = str(target)
+                    if mode:
+                        publish["mode"] = mode
+                    elif publish.pop("mode", None):
+                        publish.pop("published_hash", None)  # the artifact never saw this board's pages
                     write_json(board_dir / PUBLISH, publish)
+            size = render_to(board_dir, b, target, now)
             attach_session(env, ctx.session, board_dir, now, by=ctx.by)
-            line = publish_line(board_dir, b)
+            line = publish_line(board_dir, b) or local_line(board_dir, b)
             out(line or f"rendered {target} ({size // 1024} KB, seq {b.seq}); published")
             return 0
         if command == "published":

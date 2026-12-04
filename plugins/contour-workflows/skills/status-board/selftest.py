@@ -1395,6 +1395,50 @@ try:
     rclock.tick()
     run(["--board", str(r12), "note", "P1", "one more"], rclock, renv)
     ok("an append retires the cache it outdated", False, bd.read_json(r12 / "state.json", {}).get("hash") == cache.get("hash"))
+
+    # Offline mode: `render --local` writes a Markdown checklist to a local file; writing it is the publish,
+    # so no artifact is ever asked for. The artifact stays the default: a plain render switches back.
+    rl = fresh("rl")
+    md = tmp / "review" / "rl.md"
+    for argv in (["phase", "add", "P2", "Two"], ["land", "P2"], ["start", "P1.a", "--extra", "Alpha"],
+                 ["done", "P1.a"], ["start", "P1.b", "--extra", "Beta"],
+                 ["block", "P1", "--on", "owner:badge registration", "needs the badge"],
+                 ["followup", "add", "pool over arena", "--phase", "P1"], ["decide", "go easy on RAM"]):
+        rclock.tick()
+        rc, _, err = run(["--board", str(rl), *argv], rclock, renv)
+        ok(f"local board: {' '.join(argv[:2])}", (0, ""), (rc, err))
+    rclock.tick()
+    rc, out, err = run(["--board", str(rl), "render", "--out", str(md), "--local"], rclock, renv)
+    ok("render --local: exit 0, one 'local:' line naming the file", (0, f"local: {md.resolve()}", ""),
+       (rc, out.strip().rsplit(" (seq", 1)[0], err))
+    text = md.read_text(encoding="utf-8") if md.is_file() else ""
+    for needle in ("# rl\n", "- [x] P2 Two", "- [ ] P1 One", "  - [x] P1.a Alpha", "  - [ ] P1.b Beta — running",
+                   "## Waiting on you", "- [ ] B1 badge registration (P1)", "## Follow-ups",
+                   "- [ ] F1 pool over arena (P1)", "go easy on RAM"):
+        has(f"local page has {needle!r}", needle, text)
+    ok("the local page is plain Markdown, no HTML", False, "<html" in text or "<div" in text)
+    rc, out, _ = run(["--board", str(rl), "check"], rclock, renv)
+    ok("check: a local page is never stale", (0, ""), (rc, out))
+    rclock.tick()
+    rc, out, _ = run(["--board", str(rl), "done", "P1.b"], rclock, renv)
+    ok("an event rewrites the local page and asks for no artifact", (0, False, True),
+       (rc, "publish:" in out, "- [x] P1.b Beta" in md.read_text(encoding="utf-8")))
+    ok("…and its 'local:' line", True, f"local: {md.resolve()}" in out)
+    rc, out, _ = run(["--board", str(rl), "check"], rclock, renv)
+    ok("check stays quiet after the event", (0, ""), (rc, out))
+    rc, out, _ = run(["--board", str(rl), "status", "--markdown"], rclock, renv)
+    ok("status --markdown prints the local page", (0, md.read_text(encoding="utf-8")), (rc, out))
+    rhook("post-bash", {"session_id": "local-ctl", "cwd": "/", "tool_input": {
+        "command": f"python3 {board_py} --board {rl} note P1 x"}})
+    ok("stop: a local board never blocks its session", "", rhook("stop", {"session_id": "local-ctl", "cwd": "/"}))
+    rclock.tick()
+    rc, out, _ = run(["--board", str(rl), "render", "--out", str(tmp / "review" / "rl.html")], rclock, renv)
+    ok("a plain render switches back to the artifact (the default)", (0, True), (rc, out.startswith("publish:")))
+    ok("…and writes HTML again", True, "<html" in (tmp / "review" / "rl.html").read_text(encoding="utf-8").lower())
+
+    # A board never rendered with --local stays an artifact board: status --markdown still works for the chat.
+    rc, out, _ = run(["--board", str(r1), "status", "--markdown"], rclock, renv)
+    ok("status --markdown works on an artifact board too", (0, True), (rc, out.startswith("# r1\n")))
 except StopIteration:
     pass
 finally:

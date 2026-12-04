@@ -1,6 +1,6 @@
 ---
 name: status-board
-description: Use when the user wants to follow a run without having to ask — "keep me posted", "keep me updated", "keep me in the loop", "let me know how it goes", "report back as you go", "I want to follow along", "track progress", "I'll check in from my phone", "show me where we are" during a long run — or wants it timed, "time how long each phase takes". Also to set up, update or publish a status board or its page, or to start a board late from the plans, ledgers and logs a run already left. One event-sourced store per board in the repository's git common dir, shared by every worktree; every state change is one short `board.py` command, and the board — counts, states, blockers, times, the dependency graph — is derived from those events, never typed. One phone-friendly page at one private artifact URL; harness hooks block the end of a turn that leaves the page behind the data. The local counterpart of /sprint-status.
+description: Use when the user wants to follow a run without having to ask — "keep me posted", "keep me updated", "keep me in the loop", "let me know how it goes", "report back as you go", "I want to follow along", "track progress", "I'll check in from my phone", "show me where we are" during a long run — or wants it timed, "time how long each phase takes". Also to set up, update or publish a status board or its page, or to start a board late from the plans, ledgers and logs a run already left. One event-sourced store per board in the repository's git common dir, shared by every worktree; every state change is one short `board.py` command, and the board — counts, states, blockers, times, the dependency graph — is derived from those events, never typed. One phone-friendly page at one private artifact URL — or, offline, a Markdown checklist in a local file (`render --local`); harness hooks block the end of a turn that leaves the page behind the data. The local counterpart of /sprint-status.
 argument-hint: "[init | import | status | publish]"
 allowed-tools: Bash(git:*), Bash(python3:*), Bash(python:*), Read, Artifact
 ---
@@ -95,6 +95,23 @@ icon `checklist`. The PostToolUse hook records the publish — there is no ackno
   owner is told the new link. Any other failure: report it, and do not create another.
 - The Artifact tool missing (e.g. after a container restart): `$B published --unavailable`; the
   hooks then warn instead of blocking for an hour, naming the local file.
+
+## Offline: a local Markdown file instead of the artifact
+
+The artifact is the default. When the owner wants **no artifact** — offline, or the board only on
+disk — make the board local once:
+
+```
+$B render --out <repo>/STATUS.md --local     # or any path; prints `local: <path> (seq N)`
+```
+
+The page is then a Markdown checklist — `- [x]` done, `- [ ]` not done, per phase and task, with
+**Waiting on you**, follow-ups and the latest decisions — and every event rewrites it. Writing the
+file *is* the publish: no `publish:` line, no Artifact call, and the hooks never block for it. A
+later `$B render --out <file>.html` (without `--local`) returns the board to the artifact.
+
+`$B status --markdown` prints the same checklist on any board, local or not: paste it into a reply
+when the owner asks for the status in the chat.
 
 ## The hooks (shipped with the plugin)
 
