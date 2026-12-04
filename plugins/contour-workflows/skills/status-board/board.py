@@ -58,6 +58,7 @@ LONG_STEP_SAMPLES = 3        # finished steps a phase needs before its median co
 LONG_BLOCK_HOURS = 12        # an explicit block open longer than this is flagged
 GH_CACHE = "gh-cache.json"   # until-/tracks- lookups: one gh call per item and hour at most
 GH_CACHE_MINUTES = 60
+PUBLISH_LAG_MINUTES = 30     # the post-bash reminder: a page this far behind its newest event
 ACTIVE_HOURS = 24
 DEFAULT_SILENCE_MINUTES = 90
 NEW_ARTIFACT = '(new artifact; icon "checklist")'
@@ -3070,8 +3071,65 @@ def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out)
         out(json.dumps({"systemMessage": line}))
 
 
+def event_line(board_dir: Path, last: bool) -> dict | None:
+    """The store's first or last complete event, read from its head or tail only (the hooks stay fast)."""
+    try:
+        with (board_dir / EVENTS).open("rb") as f:
+            if last:
+                f.seek(max(0, f.seek(0, os.SEEK_END) - LINE_LIMIT * 2))
+            lines = f.read(LINE_LIMIT * 2).split(b"\n")[:-1]  # what follows the last newline is still in flight
+    except OSError:
+        return None
+    for raw in reversed(lines) if last else lines[:1]:
+        with contextlib.suppress(ValueError):
+            event = json.loads(raw)
+            if isinstance(event, dict):
+                return event
+    return None
+
+
+def publish_lag_line(board_dir: Path, now: datetime.datetime) -> str | None:
+    """'status board page is N min behind its events: publish PATH → URL' when unpublished events exist and the
+    published page is over PUBLISH_LAG_MINUTES older than the newest one; None otherwise. Reads publish.json
+    and the store's first and last lines only."""
+    publish = read_json(board_dir / PUBLISH, {})
+    unavailable = stamp(publish.get("unavailable_until"))
+    if not publish.get("out") or is_local(publish) or (unavailable is not None and unavailable > now):
+        return None
+    newest = event_line(board_dir, last=True)
+    if newest is None or int(newest.get("seq") or 0) <= int(publish.get("published_seq") or 0):
+        return None
+    page_at = stamp(publish.get("at")) or stamp((event_line(board_dir, last=False) or {}).get("logged"))
+    newest_at = stamp(newest.get("logged"))
+    if page_at is None or newest_at is None:
+        return None
+    lag = (newest_at - page_at).total_seconds() / 60
+    if lag <= PUBLISH_LAG_MINUTES:
+        return None
+    return f"status board page is {int(lag)} min behind its events: publish {publish['out']} → {publish.get('url') or NEW_ARTIFACT}"
+
+
+def hook_post_bash_publish(payload: dict, env: dict, now: datetime.datetime, out) -> None:
+    """One reminder line after a board.py command while the published page lags its events. Never for a lane."""
+    command = (payload.get("tool_input") or {}).get("command") or ""
+    if "board.py" not in command or tool_failed(payload):
+        return
+    cwd = Path(payload.get("cwd") or os.getcwd())
+    for invocation in board_invocations(command):
+        if (invocation.assignments.get("STATUS_BOARD_BY") or env.get("STATUS_BOARD_BY")) == "lane":
+            return
+        board_dir = board_of_invocation(invocation, cwd, env)
+        if board_dir is None:
+            continue
+        line = publish_lag_line(board_dir, now)
+        if line:
+            out(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}}))
+        return
+
+
 HOOKS: dict[str, Callable] = {
     "post-bash": hook_post_bash,
+    "post-bash-publish": hook_post_bash_publish,
     "pre-artifact": hook_pre_artifact,
     "post-artifact": hook_post_artifact,
     "prompt": lambda payload, env, now, out: hook_check("prompt", payload, env, now, out),

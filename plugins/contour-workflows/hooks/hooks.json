@@ -1,5 +1,5 @@
 {
-  "description": "clang-format on C/C++ edits (when the project defines a .clang-format style; only with the exact build a .clang-format-version declares, where one does), and a guard that blocks name-matched kills of the contour daily driver; and the status board's staleness guard: the turn of the session that owns the page may not end with unpublished board events (each status-board hook fails open)",
+  "description": "clang-format on C/C++ edits (when the project defines a .clang-format style; only with the exact build a .clang-format-version declares, where one does), and a guard that blocks name-matched kills of the contour daily driver; and the status board's staleness guard: a reminder after a board.py command once the published page is 30 min behind its events, and the turn of the session that owns the page may not end with unpublished board events (each status-board hook fails open)",
   "hooks": {
     "PreToolUse": [
       {
@@ -40,6 +40,16 @@
           {
             "type": "command",
             "command": "command -v python3 >/dev/null 2>&1 || exit 0; f=\"${CLAUDE_PLUGIN_ROOT}/skills/status-board/board.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" check --hook post-bash 2>/dev/null || exit 0",
+            "timeout": 3
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v python3 >/dev/null 2>&1 || exit 0; f=\"${CLAUDE_PLUGIN_ROOT}/skills/status-board/board.py\"; [ -f \"$f\" ] || exit 0; p=$(cat); case \"$p\" in *board.py*) ;; *) exit 0 ;; esac; printf '%s' \"$p\" | python3 \"$f\" check --hook post-bash-publish 2>/dev/null || exit 0",
             "timeout": 3
           }
         ]

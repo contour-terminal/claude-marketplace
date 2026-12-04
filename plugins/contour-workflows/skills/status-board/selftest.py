@@ -1441,7 +1441,7 @@ try:
     ok("status --markdown works on an artifact board too", (0, True), (rc, out.startswith("# r1\n")))
 
     # =============================================================================================
-    # Reliability: tick, unblock by ref, release conditions, tracked
+    # Reliability: tick, the publish-lag hook, unblock by ref, release conditions, tracked
     # follow-ups, park, and overlong steps
     # =============================================================================================
 
@@ -1509,6 +1509,35 @@ try:
     rc, out, _ = k(k1, "tick")
     ok("tick: a warning alone exits 1, no publish named", (1, False), (rc, "publish:" in out))
     has("tick: a block open past 12 h (S9)", "B1 on P1.2 open 13 h", out)
+
+    # 2. The publish-lag hook: one line only when unpublished events are >30 min newer than the page.
+    def lag_hook(board: Path, command: str | None = None, hook_env: dict | None = None) -> str:
+        payload = {"session_id": "k", "cwd": "/", "tool_input": {"command": command or f"python3 board.py --board {board} note P1 x"}}
+        return run(["check", "--hook", "post-bash-publish"], kclock, hook_env or kenv, json.dumps(payload))[1].strip()
+
+    k2, k2_page = kboard("k2")
+    ok("lag hook: silent when the page is current", "", lag_hook(k2))
+    k(k2, "note", "P1", "ten minutes on")
+    ok("lag hook: silent while the lag is under 30 min", "", lag_hook(k2))
+    kclock.tick(40)
+    k(k2, "note", "P1", "forty minutes on")
+    line = lag_hook(k2)
+    ok("lag hook: one JSON line for Claude", 1, len(line.splitlines()))
+    context = json.loads(line or "{}").get("hookSpecificOutput", {}).get("additionalContext", "")
+    has("lag hook: names the lag, the path and the url",
+        f"status board page is 42 min behind its events: publish {k2_page} → https://claude.ai/artifact/k2", context)
+    ok("lag hook: a command without board.py is silent", "", lag_hook(k2, "ls -l"))
+    k2_publish = bd.read_json(k2 / bd.PUBLISH, {})
+    bd.write_json(k2 / bd.PUBLISH, {**k2_publish, "mode": bd.LOCAL_MODE})
+    ok("lag hook: a local board is never reminded (writing its file is the publish)", "", lag_hook(k2))
+    bd.write_json(k2 / bd.PUBLISH, k2_publish)
+    ok("lag hook: a lane is never reminded", "", lag_hook(k2, f"STATUS_BOARD_BY=lane python3 board.py --board {k2} note P1 x"))
+    ok("lag hook: silent while the Artifact tool is marked missing", "",
+       (k(k2, "published", "--unavailable"), lag_hook(k2))[1])
+    k(k2, "published")
+    ok("lag hook: silent once published", "", lag_hook(k2))
+    ok("lag hook: reads only the store's ends", ({"seq": 1}, None),
+       ({"seq": (bd.event_line(k2, last=False) or {}).get("seq")}, bd.event_line(tmp / "nowhere", last=True)))
 
     # 3. unblock by ref closes that ref's open blocks and only those; an id on another ref is refused.
     k3, _ = kboard("k3")
@@ -1664,6 +1693,7 @@ finally:
 
 hooks = json.loads((HERE.parent.parent / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
 wanted = {("UserPromptSubmit", None, "prompt"), ("Stop", None, "stop"), ("PostToolUse", "Bash", "post-bash"),
+          ("PostToolUse", "Bash", "post-bash-publish"),
           ("PreToolUse", "Artifact", "pre-artifact"), ("PostToolUse", "Artifact", "post-artifact")}
 found = set()
 board_hooks = []
@@ -1675,7 +1705,7 @@ for event, groups in hooks.items():
                 found.add((event, group.get("matcher"), m.group(1)))
                 board_hooks.append(h["command"])
                 ok(f"hooks.json: {event} {m.group(1)} times out at 3 s", 3, h.get("timeout"))
-ok("hooks.json wires the five modes", wanted, found)
+ok("hooks.json wires the six modes", wanted, found)
 # The hooks fail open: no python3, no script, or any exception is a silent exit 0.
 bash = shutil.which("bash")
 if bash and os.name == "posix":
