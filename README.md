@@ -261,7 +261,9 @@ Both GitHub and GitLab are supported where it matters (`/create-pr`, `/draft-pr`
 data. Each runs in a few milliseconds and prints nothing unless the session has used a board in the
 last 24 hours:
 
-- **PostToolUse on Bash** attaches the session to the board its first `board.py` command used.
+- **PostToolUse on Bash** attaches the session to the board its first `board.py` command used,
+  and, once the published page is over 30 minutes behind the newest event, adds one line naming the
+  publish to make. A shell-level match on `board.py` keeps every other command from starting Python.
 - **PostToolUse on Artifact** records a publish of the board's page — the hash the page carries,
   and the URL on a first publish — so no acknowledgement step exists to forget.
 - **UserPromptSubmit** adds one line of context when the page lags the data, a ledger moved, or a
@@ -368,7 +370,7 @@ not been seen to test anything.
 
 A change to the status board runs its self-test: the fold's derived states and metrics table by
 table, every CLI refusal in a throwaway repository and its linked worktree, eight concurrent
-writers, each hook mode against recorded stdin, `sync` against a fake `gh`, the import of a trimmed
+writers, each hook mode against recorded stdin, `sync` and `tick` against a fake `gh`, the import of a trimmed
 copy of a real run (twice: the second appends nothing), and the page rendered from it — balanced,
 self-contained, within its size budget, every anchor resolving. It also runs the 1.x suite in
 `legacy/`, which needs `pip install markdown`:

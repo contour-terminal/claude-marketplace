@@ -1,7 +1,7 @@
 ---
 name: status-board
 description: Use when the user wants to follow a run without having to ask — "keep me posted", "keep me updated", "keep me in the loop", "let me know how it goes", "report back as you go", "I want to follow along", "track progress", "I'll check in from my phone", "show me where we are" during a long run — or wants it timed, "time how long each phase takes". Also to set up, update or publish a status board or its page, or to start a board late from the plans, ledgers and logs a run already left. One event-sourced store per board in the repository's git common dir, shared by every worktree; every state change is one short `board.py` command, and the board — counts, states, blockers, times, the dependency graph — is derived from those events, never typed. One phone-friendly page at one private artifact URL — or, offline, a Markdown checklist in a local file (`render --local`); harness hooks block the end of a turn that leaves the page behind the data. The local counterpart of /sprint-status.
-argument-hint: "[init | import | status | publish]"
+argument-hint: "[init | import | tick | status | publish]"
 allowed-tools: Bash(git:*), Bash(python3:*), Bash(python:*), Read, Artifact
 ---
 
@@ -54,10 +54,13 @@ $B phase set P5 --pr isoline#32 --eta "2026-12-01 18:00:00" --ledger <worktree>/
 | where a phase or task is | `$B note P5 "coverage tests, then the last CI run"` |
 | a stall, once found | `$B idle P21 --since "2026-12-01 13:25:00" "build ended unnoticed — nudged"` |
 | something waits | `$B block P12 --on P7 "Task 3 (fibers) needs P7's code memory"` → `B14` |
+| … until a PR or issue | `$B block P6.16 "needs the fix" --until-pr owner/repo#N` (or `--until-issue`; `--until "TEXT"` is shown) |
+| it no longer waits | `$B unblock P6.16` (its open blocks, not its tasks') or `$B unblock B14 --ref P6.16` |
+| a lane set aside (night) | `$B park P21 --until 08:00 --why "night rule"` … `$B unpark P21` |
 | a phase merges | `$B land P11 --pr isoline#22 [--commit b536e2cc]` |
 | work is dropped | `$B drop P7.7 "GCS moves to P6"` (a task or a phase) |
 | a decision | `$B decide "go easy on RAM" [--by owner\|ruling\|controller] [--phase P5]` |
-| a follow-up | `$B followup add "x86-64 encoder: pool over arena" --phase P5` → `F12`; `$B followup close F12` |
+| a follow-up | `$B followup add "x86-64 encoder: pool over arena" --phase P5 [--tracks owner/repo#N]` → `F12`; `$B followup close F12` |
 | a mistake | `$B undo 2071 "logged against the wrong task"` (the latest event of its ref) |
 
 - Times come from the clock. `--at "YYYY-MM-DD HH:MM:SS"` (seconds included) or `--commit REV`
@@ -77,6 +80,14 @@ mechanism. The moment a target is met — `land P7`, or `sync` seeing the PR mer
 it clears with no command, and its holders turn **ready**. Owner and ext blockers clear with
 `$B answer B15 "registered"` or `$B unblock B15`; owner blockers show under **Waiting on you**. A
 blocked task's clock stops.
+
+Explicit blocks close themselves too: `done P6.16` closes the open blocks on P6.16, `land P6` those on
+P6 and its tasks, and `tick` closes a `--until-pr` block when the PR merges and an `--until-issue` one
+when the issue closes. Every closure prints `closed B23 on P6.16: <what> (<why>)`, `--quiet` or not.
+`unblock` refuses an id whose ref differs from `--ref`.
+
+**Parked** (`park`) is neither running nor idle-by-accident: its own group on the page and line in
+`status`, idle in the timeline, never flagged as silent. `start`, `done` or `note` on it unparks it.
 
 ## Publishing
 
@@ -118,6 +129,7 @@ when the owner asks for the status in the chat.
 | Hook | What it does |
 |---|---|
 | `PostToolUse` Bash | a command that *runs* `board.py` (not one that merely names it; `$B …` and `env`/`time` prefixes count) attaches the session to its board (24 h) |
+| `PostToolUse` Bash | after such a command, one line — `status board page is N min behind its events: publish PATH → URL` — while unpublished events are over 30 min newer than the published page; never for a lane. Reads `publish.json` and the store's ends only |
 | `PreToolUse` Artifact | publishing the out path snapshots the hash the page carries at that moment |
 | `PostToolUse` Artifact | records that snapshot (and the URL on a first publish); the publisher becomes the page's **owner** — never a lane session (`STATUS_BOARD_BY=lane`), and an interrupted one records nothing |
 | `UserPromptSubmit` | the owner only: one line before the owner's message when the page lags or the run went quiet. A page with no owner (its controller restarted under a new session id) gives the line to the most recently attached session that is not a lane, until it publishes and so owns the page |
@@ -128,15 +140,26 @@ A hook is silent when the board is current, and in any session not attached. It 
 is a silent exit 0. Signals: S1
 unpublished, S2 ledger drift, S3 no event for 90 min while phases run (4 h at night,
 `set --silence 90m --night 22:30-08:00=4h`), S4 an overdue ETA, S5 a task with no event for 8 h,
-S6 a branch that moved after its phase's last event, S7 the tool marked missing.
+S6 a branch that moved after its phase's last event, S7 the tool marked missing. `check` and `tick`
+add S8 an overlong step, S9 a block open over 12 h, S10 a block on a finished ref; the hooks never
+raise those.
 
-## Stall checks and reconciling
+## Check-ins: `$B tick`
 
-Every stall check is `$B sync && $B check` — empty output means the board is current. `sync` reads
+Every periodic check-in is **`$B tick`**: sync, the closures above, `check` and `render` in one. **No
+output and exit 0** means nothing to do. Otherwise it prints one line: **exit 2** — it names the
+`publish:` to make (answer it with the Artifact call), plus anything new; **exit 1** — a warning
+alone (a stall, a block open over 12 h or on a finished ref, a step running past max(6 h, 3× its
+phase's median step)). GitHub reads for `--until-*` and `--tracks` are cached an hour per item in the
+board dir and fail soft: offline is no change and no noise.
+
+## Reconciling
+
+`$B sync && $B check` are tick's halves. `sync` reads
 only the new lines of each phase's ledger (`Task N: complete`, `dispatched`, `DONE`, with or without
 a time stamp) and asks `gh` about every open landing PR and every `pr:`/`ci:` target; a merged
 landing PR lands its phase at `mergedAt`. It is idempotent, and lists every ledger line it could not
-use with file and line. `$B status` prints six lines; `$B graph [P7]` what waits on what. The page
+use with file and line. `$B status` prints a few lines; `$B graph [P7]` what waits on what. The page
 keeps the latest 25 decisions; `$B log --type decide --tail N` reads the rest.
 
 ## Import: a board started late is still complete
@@ -159,6 +182,12 @@ carries the source it came from: a second run appends nothing, and a better sour
 an estimate (`≈` on the page) without rewriting anything. What cannot be inferred is listed in the
 report and in the page's **Import gaps** card; `$B import --ack N` dismisses one. A 1.x board: import
 it, then copy `STATUS.md` and the old time log to `<board dir>/archive/`.
+
+## Event schema additions (all optional; old stores load unchanged)
+
+`block.data`: `until` (text), `until_ref` (`pr:owner/repo#N` | `issue:owner/repo#N`). `unblock.data`:
+`holder`, `what` (for the log line). `followup.add.data.tracks`: `owner/repo#N`. New types: `park`
+(`until`, `why`) and `unpark` on a phase or task ref.
 
 ## Rules
 
