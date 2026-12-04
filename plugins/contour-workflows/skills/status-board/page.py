@@ -123,7 +123,7 @@ details[open].landed-group > summary h3::before, .phase[open] > summary .nm::bef
 .meter.full { display:block; border-radius:3px; background:var(--done); }
 .badge { display:inline-block; white-space:nowrap; font-size:.64rem; font-weight:700; line-height:1.5; letter-spacing:.05em; text-transform:uppercase; padding:0 .45rem; border-radius:999px; border:1px solid currentColor; vertical-align:.12em; margin-left:4px; }
 .badge.running { color:var(--running); } .badge.blocked { color:var(--blocked); } .badge.ready { color:var(--ready); }
-.badge.waiting, .badge.queued, .badge.dropped { color:var(--todo); } .badge.landed { color:var(--done); }
+.badge.waiting, .badge.queued, .badge.dropped, .badge.parked { color:var(--todo); } .badge.landed { color:var(--done); }
 .pbody { border-top:1px solid var(--rule); padding:8px 12px 12px; min-width:0; display:grid; gap:8px; }
 .hint { margin:0; font-size:.82rem; color:var(--muted); font-style:italic; }
 .goal { margin:0; font-size:.9rem; color:var(--muted); max-width:70ch; }
@@ -251,8 +251,8 @@ SCRIPT = """<script>
 </script>"""
 
 GROUPS = (("running", "Running", ("running",)), ("blocked", "Blocked", ("blocked",)),
-          ("ready", "Ready", ("ready",)), ("next", "Up next", ("waiting", "queued")))
-MARKS = {"done": "✓", "running": "●", "blocked": "■", "ready": "○", "queued": "○", "dropped": "✕"}
+          ("ready", "Ready", ("ready",)), ("parked", "Parked", ("parked",)), ("next", "Up next", ("waiting", "queued")))
+MARKS = {"done": "✓", "running": "●", "blocked": "■", "ready": "○", "queued": "○", "dropped": "✕", "parked": "◐"}
 METER_CELLS = {"running": "r", "blocked": "b", "ready": "y"}
 METER_ORDER = {"d": 0, "r": 1, "b": 2, "y": 3}
 # The page budget (150 KB for a whole run) is kept by what is left out, not by trimming text:
@@ -293,7 +293,21 @@ def link(text: str, href: str | None) -> str:
 
 def blocker_html(b: bd.Board, blockers: list[bd.Blocker]) -> str:
     phrase, href = bd.blocker_line(b, blockers)
-    return link(phrase, href)
+    until = f" · until {e(blockers[0].until)}" if blockers[0].until and not blockers[0].target.endswith(blockers[0].until) else ""
+    return link(phrase, href) + until
+
+
+def park_text(owner: bd.Phase | bd.Task) -> str:
+    """'parked until 08:00 — night rule' for a parked phase or task; '' when it is not parked."""
+    park = bd.parked(owner.parks)
+    if park is None:
+        return ""
+    return "parked" + (f" until {park.until}" if park.until else "") + (f" — {park.why}" if park.why else "")
+
+
+def idle_spans(phase: bd.Phase) -> list[bd.Idle]:
+    """Stalls and parked time alike: both are idle on the strip and the timeline."""
+    return phase.idles + phase.parked_spans
 
 
 def meter(b: bd.Board, phase: bd.Phase) -> str:
@@ -371,6 +385,9 @@ def sub_line(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
         return f'<span class="sub">merged {approx(phase.landed)}{e(when)}</span>'
     if state == "dropped":
         return f'<span class="sub">dropped: {e(phase.dropped or "")}</span>'
+    if state == "parked":
+        text = next((t for t in map(park_text, [phase, *(b.tasks[r] for r in phase.tasks)]) if t), "parked")
+        return f'<span class="sub">{e(text)}</span>'
     note = bd.newest_note(phase)
     return f'<span class="sub">{e(note.text) if note else "queued"}</span>'
 
@@ -477,6 +494,8 @@ def task_li(b: bd.Board, task: bd.Task, now: datetime.datetime, held: int = 1) -
                   f'{" (clock stopped)" if task.start else ""}{also}</span>')
     if task.state == "running":
         detail = steps_html(task, now)
+    if task.state == "parked":
+        detail = f'<span class="tnote">{e(park_text(task) or park_text(b.phases[task.phase]))}</span>'
     number = task.id if not task.extra else "+"
     return (f'<li id="{bd.anchor(task.ref)}" class="{task.state}"><span class="tn"><span class="mark">{MARKS.get(task.state, "○")}</span>{e(number)}</span>'
             f'<span class="tt">{e(task.title or task.id)}{extra}{detail}</span><span class="tr">{e(task_right(b, task, now))}</span></li>')
@@ -543,7 +562,7 @@ def strip_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
         task_end = task.end.at if task.end else now
         for s, t in bd.subtract((task.start.at, task_end), [(a, z) for a, z in task.intervals]):
             segs.append(f'<span class="seg blk" style="left:{pct(s):.2f}%;width:{max(pct(t) - pct(s), .35):.2f}%"></span>')
-    for idle in phase.idles:
+    for idle in idle_spans(phase):
         segs.append(f'<span class="seg idle" style="left:{pct(idle.since):.2f}%;width:{max(pct(idle.until) - pct(idle.since), .3):.2f}%"></span>')
     now_line = '<span class="nowline"></span>' if not phase.landed else ""
     return (f'<div class="strip" role="img" aria-label="{e(phase.id)} tasks over time">{"".join(segs)}{now_line}</div>'
@@ -569,7 +588,7 @@ def notes_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
 
 def body(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
     """A phase's detail. A landed or dropped phase is history: its totals only, no task list and no strip."""
-    idle = sum((i.until - i.since).total_seconds() for i in phase.idles)
+    idle = sum((i.until - i.since).total_seconds() for i in idle_spans(phase))
     fixes = sum(b.tasks[r].fix_rounds for r in phase.tasks)
     kv = [("Active", bd.short_hours(phase.active)), ("Agent-hours", bd.short_hours(phase.agent))]
     if idle:
@@ -605,7 +624,7 @@ def masthead(b: bd.Board, phases: list[bd.Phase], side: list[bd.Phase], now: dat
     for p in phases + side:
         d, t = bd.counts(b, p)
         done, total = done + d, total + t
-    states = {s: sum(1 for p in phases if p.state == s) for s in ("running", "blocked", "ready")}
+    states = {s: sum(1 for p in phases if p.state == s) for s in ("running", "blocked", "ready", "parked")}
     owner = [bl for bl in b.all_blockers if bl.cleared is None and bl.target.startswith("owner:")]
     side_landed = sum(1 for p in side if p.landed)
     agent_mark = "≈ " if b.agent and b.estimated / b.agent > 0.10 else ""
@@ -618,7 +637,8 @@ def masthead(b: bd.Board, phases: list[bd.Phase], side: list[bd.Phase], now: dat
         stat("Elapsed", e(bd.duration(b.elapsed)), f"since {e(b.first_at.strftime('%m-%d %H:%M'))}" if b.first_at else ""),
         stat("Agent-hours", f"{agent_mark}{e(bd.short_hours(b.agent))}", "summed over parallel lanes"),
         f'<div class="stat" role="listitem"><b>Now</b><div class="pills"><span class="pill r">{states["running"]} running</span>'
-        f'<span class="pill b">{states["blocked"]} blocked</span><span class="pill y">{states["ready"]} ready</span></div>'
+        f'<span class="pill b">{states["blocked"]} blocked</span><span class="pill y">{states["ready"]} ready</span>'
+        + (f'<span class="pill">{states["parked"]} parked</span>' if states["parked"] else "") + '</div>'
         f'<div class="s">{len(owner)} waiting on you</div></div>',
         stat("Data as of", e(data_at.strftime("%m-%d %H:%M:%S")) if data_at else "—",
              f'<span data-rendered="{now.astimezone().isoformat()}">rendered {e(now.strftime("%H:%M:%S"))}</span>', " sm"),
@@ -711,7 +731,7 @@ def timeline(b: bd.Board, phases: list[bd.Phase], now: datetime.datetime) -> str
         segs = [f'<span class="seg {phase.state}{est}" style="left:{pct(s):.2f}%;width:{max(pct(t) - pct(s), .25):.2f}%"></span>'
                 for s, t in merged]
         segs += [f'<span class="seg idle" style="left:{pct(i.since):.2f}%;width:{max(pct(i.until) - pct(i.since), .25):.2f}%"></span>'
-                 for i in phase.idles]
+                 for i in idle_spans(phase)]
         if phase.landed:
             segs.append(f'<span class="land" style="left:{pct(phase.landed.at):.2f}%" title="landed {e(short(phase.landed.at, now))}"></span>')
         out.append(f'<div class="tl-row"><a class="tl-name" href="#{bd.anchor(phase.id)}"><span class="pid">{e(phase.id)}</span> '
@@ -727,7 +747,7 @@ def timeline(b: bd.Board, phases: list[bd.Phase], now: datetime.datetime) -> str
     legend = ('<ul class="legend"><li><span class="sw" style="background:var(--done)"></span>active, landed</li>'
               '<li><span class="sw" style="background:var(--running)"></span>active, running</li>'
               '<li><span class="sw" style="background:var(--blocked)"></span>active, now blocked</li>'
-              '<li><span class="sw seg idle"></span>idle stall</li>'
+              '<li><span class="sw seg idle"></span>idle: a stall, or parked</li>'
               '<li><span class="sw seg est" style="background:var(--done)"></span>estimated (from git or ordering)</li>'
               '<li><span class="land" style="position:static;margin:0;display:inline-block"></span>landed</li>'
               '<li><span class="sw" style="background:var(--accent);width:2px"></span>now</li></ul>')
@@ -769,7 +789,7 @@ def followups(b: bd.Board, now: datetime.datetime) -> str:
 
     def li(f: bd.FollowUp) -> str:
         phase = f' <a href="#{bd.anchor(f.phase)}">{e(f.phase)}</a>' if f.phase and f.phase in b.phases else ""
-        note = f" — closed: {e(f.note)}" if f.closed and f.note else ""
+        note = f" — closed: {e(f.note)}" if f.closed and f.note else (f" — tracks {e(f.tracks)}" if f.tracks else "")
         return f'<li><time><span class="fid">{e(f.id)}</span> {e(f.at.strftime("%m-%d"))}</time><span>{e(f.text)}{phase}{note}</span></li>'
 
     more = (f'<details class="more" id="followups-closed"><summary>{len(closed)} closed</summary>{entries([li(f) for f in closed])}</details>'
