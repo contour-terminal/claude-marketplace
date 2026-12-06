@@ -87,6 +87,7 @@ a few small tickets deep — see the `/sprint-dev` and `/sprint-batch` rows belo
 | `/status-board [init\|import\|status\|publish]` | One board per run in the repository's git common dir, shared by every worktree and never committed: an append-only event log written one short command at a time (`board.py done P7.6`), from which everything else is derived — tasks done of each phase, landed, running, blocked, ready, every time total, and the graph of what waits on what. Blockers name their target (a phase, a task, a PR, a CI run, the owner) and clear themselves when it is met. One phone-friendly page at one private artifact URL, re-rendered by every event; the plugin's hooks record each publish and block the end of a turn that leaves the page behind the data. A board started late is populated from the plans, ledgers, time log, old `STATUS.md` and GitHub the run already left, with every estimate marked and every gap listed. For a run with no project board, or alongside one. |
 
 | `/quiet-mode [on\|off\|status\|sweep]` | Keeps the machine quiet while work goes on — for a sleeping household, a game, a call. Nice does not quiet a fan, so it pins this user's heavy work (compilers, linkers, build tools, test runners, qemu and wine, analysis tools) onto a few CPUs at the lowest CPU and I/O priority, pauses fuzzers with `SIGSTOP`, and briefs every agent with one rule line. It touches nothing else: no browser, game or desktop, and no benchmark already pinned to its own core. A sweep at each check-in pins whatever escaped; `off` restores each process's own affinity and resumes what it paused, recognizing processes by PID and start time so a recycled PID is never touched. Linux. Works in any project. |
+| `/orchestrate [rules\|stalls\|wait-pid]` | The rules for one session running several subagents or lanes on one machine: at most two code lanes at once, gates in tiers (targeted after each fix, the full suite once per task, the cross-platform matrix once per phase), long work (fuzz campaigns, CI, rebases) started early, briefs sized for one agent, predecessors stopped, stalls checked, measurements reproducible. `rules` prints the block every background build agent's brief carries — budget, wait by PID, hand over before the context runs out; `stalls` marks worktrees where nothing runs and nothing changed; `wait-pid` waits on a process by PID. Loads on its own when a session starts orchestrating; its hooks enforce the mechanical half. |
 
 `/sprint-status` answers "where are we"; `/sprint-performance` answers "are we speeding up or slowing
 down, and which stage is slow". The first is a snapshot, the second a derivative. `/status-board`
@@ -255,6 +256,19 @@ Both GitHub and GitLab are supported where it matters (`/create-pr`, `/draft-pr`
 `/address-review`, `/fix-ci`, `/work-issue`); the platform is detected by probing `gh` and
 `glab` rather than by pattern-matching the remote URL, so self-hosted GitLab works.
 
+### orchestration guards (PreToolUse)
+
+`skills/orchestrate/orchestrate.py guard` runs before `Bash` and before `Agent`, and fails open:
+
+- **Bash:** refuses an `until`/`while` loop over `pgrep -f`/`pkill -f` — the pattern matches the
+  waiting shell's own command line, so the loop never ends — and points at `orchestrate.py wait-pid`.
+  Also refuses `git rebase --exec`/`-x`: commands there inherit `GIT_DIR`, and a test that ran git
+  under it once rewrote a shared repository's config. `CLAUDE_ORCHESTRATE_ALLOW_REBASE_EXEC=1` lifts
+  that one.
+- **Agent:** refuses a background dispatch to a non-read-only agent whose brief mentions building or
+  testing but carries neither the block `orchestrate.py rules` prints nor its two load-bearing rules
+  (wait by PID, hand over). Reviewers, researchers and foreground agents are never checked.
+
 ### status-board staleness guard (UserPromptSubmit, Stop, PostToolUse)
 
 `skills/status-board/board.py check --hook …` keeps a status board's page as current as its
@@ -384,6 +398,7 @@ no process of the machine is touched:
 
 ```
 python3 plugins/contour-workflows/skills/quiet-mode/selftest.py
+python3 plugins/contour-workflows/skills/orchestrate/selftest.py
 ```
 
 Then install from a local path to try changes before pushing:
