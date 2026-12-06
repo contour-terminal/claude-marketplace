@@ -61,6 +61,11 @@ GH_CACHE_MINUTES = 60
 PUBLISH_LAG_MINUTES = 30     # the post-bash reminder: a page this far behind its newest event
 ACTIVE_HOURS = 24
 DEFAULT_SILENCE_MINUTES = 90
+DEFAULT_IDLE_MINUTES = 180   # S12: a running phase's worktree with no process and no git change this long
+NIGHT_IDLE_MINUTES = 480     # ... inside the board's night window
+MOVED_MINUTES = 60           # S13: a branch that moved this recently is work in progress
+SAID_MINUTES = 60            # the hooks say S13 at most once per phase in this long
+SHELLS = frozenset({"bash", "sh", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "nu", "xonsh"})  # idle in a tree, not work
 NEW_ARTIFACT = '(new artifact; icon "checklist")'
 
 PHASE_ID = r"[A-Z]+\d*[a-z]?"
@@ -512,6 +517,7 @@ class Phase:
     eta: datetime.datetime | None = None
     ledgers: list = dataclasses.field(default_factory=list)
     need_tasks: list | None = None  # the plan tasks its needs hold (a part's); None: every task
+    milestones: list = dataclasses.field(default_factory=list)  # [name, gate task id]: P21a ends at P21.14
     created: datetime.datetime | None = None
     landed: Timed | None = None
     land_pr: str | None = None
@@ -598,7 +604,10 @@ class Board:
     repo: str | None = None
     repos: dict = dataclasses.field(default_factory=dict)
     silence: int = DEFAULT_SILENCE_MINUTES
+    idle_limit: int = DEFAULT_IDLE_MINUTES
     night: dict | None = None
+    top: list = dataclasses.field(default_factory=list)  # the phases the owner named top priority
+    top_why: str = ""
     phases: dict = dataclasses.field(default_factory=dict)
     tasks: dict = dataclasses.field(default_factory=dict)
     blockers: dict = dataclasses.field(default_factory=dict)
@@ -626,6 +635,16 @@ class Board:
     def phase_of(self, ref: str) -> Phase | None:
         m = TASK_REF.match(ref)
         return self.phases.get(m.group(1) if m else ref)
+
+    def milestone_phase(self, name: str) -> Phase | None:
+        """The phase that holds the milestone `name`, if any."""
+        return next((p for p in self.phases.values() if any(m[0] == name for m in p.milestones)), None)
+
+    def resolve(self, ref: str) -> str:
+        """`ref` with a milestone name in its phase part replaced by its phase's id: P21a → P21, P21a.14 → P21.14."""
+        head, dot, rest = ref.partition(".")
+        owner = None if head in self.phases else self.milestone_phase(head)
+        return f"{owner.id}{dot}{rest}" if owner else ref
 
     def task(self, ref: str, title: str = "") -> Task:
         task = self.tasks.get(ref)
@@ -676,6 +695,11 @@ def _board_set(b: Board, e: dict, at, d: dict) -> None:
     b.repos.update(d.get("repos") or {})
     if "silence" in d:
         b.silence = int(d["silence"])
+    if "idle_limit" in d:
+        b.idle_limit = int(d["idle_limit"])
+    if "top" in d:
+        b.top = list(d["top"])
+        b.top_why = d.get("top_why") or ""
     if "night" in d:
         b.night = d["night"]
 
@@ -689,6 +713,8 @@ def _phase_values(phase: Phase, d: dict, only_missing: bool) -> None:
         setattr(phase, key, list(d[key]) if isinstance(d[key], list) else d[key])
     if "eta" in d:
         phase.eta = stamp(d["eta"])
+    for name, gate in d.get("milestones") or []:  # merged by name; an empty gate removes one
+        phase.milestones = [m for m in phase.milestones if m[0] != name] + ([[name, gate]] if gate else [])
 
 
 def _phase_add(b: Board, e: dict, at, d: dict) -> None:
@@ -1465,11 +1491,44 @@ def recently_cleared(b: Board, phase: Phase, hours: int = 24) -> list[Blocker]:
     return sorted(out, key=lambda bl: bl.cleared, reverse=True)
 
 
+def planned_tasks(b: Board, phase: Phase) -> list[Task]:
+    """The tasks N/M counts, in plan order: extras count in time, never here (mistakes B3)."""
+    return [b.tasks[r] for r in phase.tasks if not b.tasks[r].extra and not b.tasks[r].dropped
+            and (b.tasks[r].in_plan or not any(b.tasks[x].in_plan for x in phase.tasks))]
+
+
 def counts(b: Board, phase: Phase) -> tuple[int, int]:
-    """N/M over plan tasks: extras count in time, never here (mistakes B3)."""
-    planned = [b.tasks[r] for r in phase.tasks if not b.tasks[r].extra and not b.tasks[r].dropped
-               and (b.tasks[r].in_plan or not any(b.tasks[x].in_plan for x in phase.tasks))]
+    """N/M over plan tasks."""
+    planned = planned_tasks(b, phase)
     return sum(1 for t in planned if t.state == "done"), len(planned)
+
+
+def milestone_spans(b: Board, phase: Phase) -> list[tuple[str, list[Task]]]:
+    """Each milestone with the tasks it covers: those after the previous milestone's gate, up to and
+    including its own. A milestone whose gate is not (or no longer) a planned task covers nothing."""
+    planned = planned_tasks(b, phase)
+    order = [t.id for t in planned]
+    gated = sorted((order.index(gate), name) for name, gate in phase.milestones if gate in order)
+    spans, start = [], 0
+    for index, name in gated:
+        spans.append((name, planned[start:index + 1]))
+        start = index + 1
+    return spans
+
+
+def current_milestone(b: Board, phase: Phase) -> tuple[str, int, int] | None:
+    """The first unfinished milestone as (name, done, total); None when the phase has none left."""
+    for name, tasks in milestone_spans(b, phase):
+        done = sum(1 for t in tasks if t.state == "done")
+        if done < len(tasks):
+            return name, done, len(tasks)
+    return None
+
+
+def milestone_text(b: Board, phase: Phase) -> str:
+    """'P21a 14/15', or '' when the phase has no unfinished milestone."""
+    current = current_milestone(b, phase)
+    return f"{current[0]} {current[1]}/{current[2]}" if current else ""
 
 
 def newest_note(phase: Phase) -> Note | None:
@@ -1718,7 +1777,26 @@ def phase_data(args, b: Board, phase_id: str) -> dict:
         if cycle:
             raise Refused(f"--needs makes a cycle: {' → '.join(cycle)}")
         data["needs"] = needs
+    if getattr(args, "milestone", None):
+        data["milestones"] = [milestone_value(b, phase_id, item) for item in args.milestone]
     return data
+
+
+def milestone_value(b: Board, phase_id: str, item: str) -> list[str]:
+    """'P21a=14' → ['P21a', '14'], checked: a name no phase or other milestone holds, a gate in the plan.
+    'P21a=' removes the milestone."""
+    name, eq, gate = (part.strip() for part in item.partition("="))
+    if not eq or not PHASE_REF.match(name):
+        raise UsageError(f"--milestone wants NAME=GATE like P21a=14, not '{item}'")
+    if name in b.phases:
+        raise Refused(f"--milestone {name}: a phase has that id")
+    owner = b.milestone_phase(name)
+    if owner is not None and owner.id != phase_id:
+        raise Refused(f"--milestone {name}: {owner.id} holds a milestone of that name")
+    phase = b.phases.get(phase_id)
+    if gate and phase is not None and phase.tasks and f"{phase_id}.{gate}" not in b.tasks:
+        raise Refused(f"--milestone {name}: {phase_id} has no task {gate}")
+    return [name, gate]
 
 
 def cmd_init(ctx: Context, b: Board, args) -> list[dict]:
@@ -1749,9 +1827,29 @@ def cmd_set(ctx: Context, b: Board, args) -> list[dict]:
         data["silence"] = parse_minutes(args.silence)
     if args.night:
         data["night"] = parse_night(args.night)
+    if args.idle_limit:
+        data["idle_limit"] = parse_minutes(args.idle_limit)
+    if args.top:
+        data.update(top_data(b, args.top, args.why))
+    elif args.why:
+        raise UsageError("--why goes with --top")
     if not data:
         raise UsageError("set: nothing to set")
     return [envelope("board.set", None, data, ctx.now, by=ctx.by)]
+
+
+def top_data(b: Board, tops: list[str], why: str | None) -> dict:
+    """--top P21 [--top P5] [--why TEXT] → the event's data; '--top none' clears. A milestone names its phase."""
+    if [t.lower() for t in tops] == ["none"]:
+        return {"top": [], "top_why": ""}
+    ids: list[str] = []
+    for top in tops:
+        phase = b.phases.get(b.resolve(top))
+        if phase is None:
+            raise Refused(f"--top {top}: no such phase or milestone")
+        if phase.id not in ids:
+            ids.append(phase.id)
+    return {"top": ids, "top_why": (why or "")[:NOTE_LIMIT]}
 
 
 def cmd_phase(ctx: Context, b: Board, args) -> list[dict]:
@@ -1760,8 +1858,11 @@ def cmd_phase(ctx: Context, b: Board, args) -> list[dict]:
     if args.action == "add":
         if args.id in b.phases:
             raise Refused(f"phase {args.id} exists; change it with: board.py phase set")
+        if b.milestone_phase(args.id) is not None:
+            raise Refused(f"{args.id} is a milestone of {b.milestone_phase(args.id).id}; pick another phase id")
         data = phase_data(args, b, args.id)
         return [envelope("phase.add", args.id, data, ctx.now, by=ctx.by)]
+    args.id = b.resolve(args.id)
     require_phase(b, args.id)
     data = phase_data(args, b, args.id)
     if not data:
@@ -2143,6 +2244,10 @@ def summary_line(event: dict) -> str:
         return f"closed {event.get('ref')} on {data['holder']}: {str(data.get('what') or '')[:60]}" + (
             f" ({data['note'][:60]})" if data.get("note") else "")
     bits = [event["type"], event.get("ref") or ""]
+    if "top" in data:
+        bits.append(f"top {' '.join(data['top']) or 'none'}")
+    if data.get("milestones"):
+        bits.append("milestone " + " ".join(f"{name}={gate}" for name, gate in data["milestones"]))
     for key in ("id", "on", "title", "step", "text", "why", "what", "note"):
         if data.get(key):
             bits.append(str(data[key])[:60])
@@ -2535,6 +2640,7 @@ class Signal:
     code: str
     severity: str  # stale | warn
     text: str
+    ref: str | None = None  # the phase it is about, where the hooks throttle it (S13)
 
 
 def silence_limit(b: Board, now: datetime.datetime) -> int:
@@ -2544,7 +2650,10 @@ def silence_limit(b: Board, now: datetime.datetime) -> int:
     return b.silence
 
 
-def signals(board_dir: Path, b: Board, now: datetime.datetime, *, with_git: bool = True) -> list[Signal]:
+def signals(board_dir: Path, b: Board, now: datetime.datetime, *, with_git: bool = True,
+            processes: Callable[[], list[str] | None] | None = None) -> list[Signal]:
+    """Every staleness signal at `now`. `processes` lists the cwds of this user's working processes, or
+    None where it cannot (default: proc_cwds); the reality checks (S12, S13) need it."""
     out: list[Signal] = []
     publish = read_json(board_dir / PUBLISH, {})
     unavailable = stamp(publish.get("unavailable_until"))
@@ -2585,7 +2694,9 @@ def signals(board_dir: Path, b: Board, now: datetime.datetime, *, with_git: bool
         last = task.last_at or (task.start.at if task.start else None)
         if task.state == "running" and last and (now - last).total_seconds() >= LONG_TASK_HOURS * 3600:
             out.append(Signal("S5", "warn", f"{task.ref} running {duration((now - last).total_seconds())} with no event"))
-    out += overlong_steps(b, now) + block_signals(b, now)
+    out += overlong_steps(b, now) + block_signals(b, now) + top_signals(b)
+    with contextlib.suppress(Exception):  # a reality check fails open: no signal, never a broken check
+        out += reality_signals(b, now, (processes or proc_cwds)())
     if with_git:
         branches = {p.branch: p for p in b.phases.values() if p.branch and not p.landed and not p.dropped}
         if branches:
@@ -2635,8 +2746,156 @@ def block_signals(b: Board, now: datetime.datetime) -> list[Signal]:
     return out
 
 
-# The signals the hooks speak of; the rest (S8–S10) are for `check` and `tick`, never a turn's end.
-HOOK_SIGNALS = frozenset({"S1", "S2", "S3", "S4", "S5", "S6", "S7"})
+def top_signals(b: Board) -> list[Signal]:
+    """S11: a top phase that nothing runs, blocks or parks."""
+    out = []
+    for pid in b.top:
+        phase = b.phases.get(pid)
+        if phase is not None and phase.state in ("ready", "queued"):
+            milestone = milestone_text(b, phase)
+            out.append(Signal("S11", "stale", f"top phase {pid}{f' ({milestone})' if milestone else ''} has no running task — "
+                                              f"start its next task, block it, or change --top", pid))
+    return out
+
+
+def proc_cwds() -> list[str] | None:
+    """The working directories of this user's processes, bar this one's ancestors (the session asking) and
+    idle shells (a terminal left open in a tree is not work). None off Linux: the reality checks skip."""
+    proc = Path("/proc")
+    if not sys.platform.startswith("linux") or not proc.is_dir():
+        return None
+    uid = os.getuid()
+    own = ancestors(os.getpid())
+    out = []
+    for entry in os.scandir(proc):
+        if not entry.name.isdigit() or int(entry.name) in own:
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            if (proc / entry.name / "comm").read_text().strip() in SHELLS:
+                continue
+            out.append(os.readlink(proc / entry.name / "cwd"))
+        except OSError:  # gone, or not ours to read
+            continue
+    return out
+
+
+def ancestors(pid: int) -> set[int]:
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            pid = int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return seen
+
+
+def mtime(path: Path) -> datetime.datetime | None:
+    try:
+        return datetime.datetime.fromtimestamp(path.stat().st_mtime).replace(microsecond=0)
+    except OSError:
+        return None
+
+
+def git_dir_of(worktree: Path) -> Path | None:
+    """A worktree's own git dir: .git itself, or where its .git file points."""
+    dot_git = worktree / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    try:
+        text = dot_git.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    path = Path(text[len("gitdir:"):].strip())
+    return path if path.is_absolute() else (worktree / path).resolve()
+
+
+@dataclasses.dataclass
+class TreeActivity:
+    processes: int                       # working processes whose cwd is in the tree
+    moved: datetime.datetime | None      # HEAD's reflog: a commit, rebase, reset or checkout
+    changed: datetime.datetime | None    # the newest of HEAD, index, HEAD's reflog and the phase's ledgers
+
+
+def reality_signals(b: Board, now: datetime.datetime, cwds: list[str] | None) -> list[Signal]:
+    """S12: a phase shown running whose worktree is idle. S13: work in a worktree whose phase shows nothing
+    running. Both read only files (no git process), so a hook can afford them; off Linux, nothing."""
+    if cwds is None:
+        return []
+    trees: dict[Path, list[Phase]] = {}
+    for phase in b.phases.values():
+        if phase.worktree and not phase.landed and not phase.dropped:
+            tree = Path(phase.worktree).expanduser()
+            if tree.is_dir():
+                trees.setdefault(tree.resolve(), []).append(phase)
+    if not trees:
+        return []
+    busy: dict[Path, int] = {}
+    for cwd in cwds:  # a nested worktree claims its own processes, not its parent's
+        holders = [tree for tree in trees if cwd == str(tree) or cwd.startswith(f"{tree}{os.sep}")]
+        if holders:
+            tree = max(holders, key=lambda t: len(str(t)))
+            busy[tree] = busy.get(tree, 0) + 1
+    night = b.night and in_window(now, b.night["from"], b.night["to"])
+    limit = max(b.idle_limit, NIGHT_IDLE_MINUTES) if night else b.idle_limit
+    out = []
+    for tree, phases in trees.items():
+        git_dir = git_dir_of(tree)
+        stamps = [mtime(git_dir / name) for name in ("HEAD", "index", "logs/HEAD")] if git_dir else []
+        moved = mtime(git_dir / "logs" / "HEAD") if git_dir else None
+        sharing = any(p.state == "running" for p in phases)  # one tree, several phases: one running covers all
+        for phase in phases:
+            ledgers = [mtime(Path(ledger).expanduser()) for ledger in phase.ledgers]
+            note = newest_note(phase)
+            known = [t for t in stamps + ledgers + [note.at if note else None] if t is not None]
+            activity = TreeActivity(busy.get(tree, 0), moved, max(known) if known else None)
+            out += tree_signals(phase, activity, sharing, now, limit)
+    return out
+
+
+def tree_signals(phase: Phase, activity: TreeActivity, sharing: bool, now: datetime.datetime,
+                 limit: int) -> list[Signal]:
+    if phase.state == "running" and not activity.processes and activity.changed is not None:
+        idle = (now - activity.changed).total_seconds()
+        if idle >= limit * 60:
+            return [Signal("S12", "warn", f"{phase.id} shows running but its worktree is idle {duration(idle)} — "
+                                          f"park it, or note why", phase.id)]
+    moved = activity.moved is not None and (now - activity.moved).total_seconds() < MOVED_MINUTES * 60
+    if phase.state in ("ready", "parked") and not sharing and (activity.processes or moved):
+        evidence = (f"{activity.processes} process{'es' if activity.processes != 1 else ''}" if activity.processes
+                    else f"branch moved {duration((now - activity.moved).total_seconds())} ago")
+        return [Signal("S13", "stale", f"work in {phase.id}'s worktree ({evidence}) but no running task — start the "
+                                       f"task (or a step) it belongs to, or unpark", phase.id)]
+    return []
+
+
+def said_once(board_dir: Path, sigs: list[Signal], now: datetime.datetime) -> list[Signal]:
+    """The hooks say S13 at most once per phase and SAID_MINUTES: a parked tree the controller is rebasing
+    would otherwise block every turn. When each was last said lives in sync.json; a busy store says none."""
+    if not any(s.code == "S13" for s in sigs):
+        return sigs
+    keep = []
+    with contextlib.suppress(Busy, OSError), locked(board_dir, wait=False):
+        state = read_json(board_dir / SYNC, {})
+        said = state.setdefault("said", {})
+        for sig in sigs:
+            if sig.code != "S13":
+                continue
+            last = stamp(said.get(sig.ref))
+            if last is None or now < last or (now - last).total_seconds() >= SAID_MINUTES * 60:
+                said[sig.ref] = when(now)
+                keep.append(sig)
+        if keep:
+            write_json(board_dir / SYNC, state)
+    return [s for s in sigs if s.code != "S13"] + keep
+
+
+# The signals the hooks speak of; the rest (S8–S10, S12) are for `check` and `tick`, never a turn's end.
+HOOK_SIGNALS = frozenset({"S1", "S2", "S3", "S4", "S5", "S6", "S7", "S11", "S13"})
 
 
 def check_line(board_dir: Path, sigs: list[Signal], b: Board) -> str:
@@ -3059,7 +3318,8 @@ def hook_check(mode: str, payload: dict, env: dict, now: datetime.datetime, out)
     if session is None or (session != owner and (owner or session != stand_in(env, board_dir))):
         return
     b = load(board_dir)
-    sigs = [s for s in signals(board_dir, b, now, with_git=(mode != "stop")) if s.code in HOOK_SIGNALS]
+    sigs = said_once(board_dir, [s for s in signals(board_dir, b, now, with_git=(mode != "stop"))
+                                 if s.code in HOOK_SIGNALS], now)
     if not sigs:
         return
     line = check_line(board_dir, sigs, b)
@@ -3180,11 +3440,16 @@ def cmd_status(ctx: Context, b: Board, args) -> int:
     if args.phase:
         phase = require_phase(b, args.phase)
         done, total = counts(b, phase)
-        ctx.out(f"{phase.id} {phase.name}: {phase.state} {done}/{total} · active {short_hours(phase.active)}")
+        milestone = milestone_text(b, phase)
+        ctx.out(f"{phase.id} {phase.name}: {phase.state} {done}/{total}{f' · {milestone}' if milestone else ''}"
+                f"{' · top' if phase.id in b.top else ''} · active {short_hours(phase.active)}")
         for task in (b.tasks[r] for r in phase.tasks):
             if task.state in ("running", "blocked", "ready", "parked"):
                 ctx.out(f"  {task.ref} {task.state}: {task.title}")
         return 0
+    top_line = top_text(b)
+    if top_line:
+        ctx.out(f"top: {top_line}")
     landed = sum(1 for p in phases if p.landed)
     done = total = 0
     for p in phases:
@@ -3197,7 +3462,7 @@ def cmd_status(ctx: Context, b: Board, args) -> int:
         by_state.setdefault(p.state, []).append(p.id)
     for state in ("running", "blocked", "ready"):
         if by_state.get(state):
-            ctx.out(f"{state}: {' '.join(by_state[state])}")
+            ctx.out(f"{state}: {' '.join(phase_label(b, b.phases[pid]) for pid in by_state[state])}")
     if by_state.get("parked"):
         parks = [(pid, parked(b.phases[pid].parks)) for pid in by_state["parked"]]
         ctx.out("parked: " + " ".join(f"{pid} (until {park.until})" if park and park.until else pid for pid, park in parks))
@@ -3208,6 +3473,25 @@ def cmd_status(ctx: Context, b: Board, args) -> int:
     if sigs:
         ctx.out("staleness: " + " · ".join(s.text for s in sigs))
     return 0
+
+
+def phase_label(b: Board, phase: Phase) -> str:
+    """'P21 (P21a 14/15)', or the bare id when the phase has no unfinished milestone."""
+    milestone = milestone_text(b, phase)
+    return f"{phase.id} ({milestone})" if milestone else phase.id
+
+
+def top_text(b: Board) -> str:
+    """'P21 P21a 14/15 · ready — why', the top phases with their current milestone and state; '' with none."""
+    parts = []
+    for pid in b.top:
+        phase = b.phases.get(pid)
+        if phase is not None:
+            milestone = milestone_text(b, phase)
+            parts.append(f"{pid}{f' {milestone}' if milestone else ''} · {phase.state}")
+    if not parts:
+        return ""
+    return "; ".join(parts) + (f" — {b.top_why}" if b.top_why else "")
 
 
 def cmd_graph(ctx: Context, b: Board, args) -> int:
@@ -3262,6 +3546,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--repos", help="key=owner/repo,…")
     c.add_argument("--silence", help="no-event warning threshold, e.g. 90m")
     c.add_argument("--night", help="a longer threshold at night, e.g. 22:30-08:00=4h")
+    c.add_argument("--idle-limit", help="S12: a running phase's worktree idle this long, e.g. 3h (8 h at night)")
+    c.add_argument("--top", action="append", metavar="PHASE",
+                   help="the owner's top priority (repeatable; a milestone names its phase; 'none' clears)")
+    c.add_argument("--why", help="why it is top")
     c = cmd("phase", "add or change a phase")
     c.add_argument("action", choices=("add", "set"))
     c.add_argument("id")
@@ -3277,6 +3565,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--pr", help="repo#n, e.g. isoline#32")
     c.add_argument("--eta", help="YYYY-MM-DD HH:MM:SS")
     c.add_argument("--ledger", action="append")
+    c.add_argument("--milestone", action="append", metavar="NAME=GATE",
+                   help="a milestone ending at gate task GATE, e.g. P21a=14 (repeatable; NAME= removes it)")
     c = cmd("import-plan", "import a phase's tasks from its plan")
     c.add_argument("phase")
     c.add_argument("plan", nargs="?")
@@ -3419,6 +3709,17 @@ WRITING_COMMANDS: dict[str, Callable] = {
 }
 
 
+# The arguments that name a phase or a task: a milestone in them names its phase (P21a → P21, P21a.14 → P21.14).
+REF_ARGUMENTS = ("ref", "phase", "on")
+
+
+def resolve_refs(b: Board, args) -> None:
+    for name in REF_ARGUMENTS:
+        value = getattr(args, name, None)
+        if isinstance(value, str):
+            setattr(args, name, b.resolve(value))
+
+
 def writes(command: str, args) -> bool:
     return command in EVENT_COMMANDS or WRITING_COMMANDS.get(command, lambda a: False)(args)
 
@@ -3509,6 +3810,7 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
             with locked(board_dir):
                 log = read_log(board_dir)
                 b = fold(log, board_dir.name)
+                resolve_refs(b, args)
                 events = append(board_dir, log, EVENT_COMMANDS[command](ctx, b, args))
             for event in events:
                 if not ctx.quiet or event["type"] == "unblock":  # what an unblock closed is always said
@@ -3536,6 +3838,8 @@ def main(argv: list[str] | None = None, *, clock: Clock = system_clock, env: dic
             err(f"warning: {problem}")
         # only the commands that read the board fold it (and so write its cache): never import, a dry run too
         b = fold(log, board_dir.name, board_dir) if command in ("status", "graph", "render") else None
+        if b is not None:
+            resolve_refs(b, args)
         if command == "status":
             return cmd_status(ctx, b, args)
         if command == "graph":
