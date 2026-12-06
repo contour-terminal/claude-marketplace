@@ -129,5 +129,56 @@ with tempfile.TemporaryDirectory() as d:
     check("stalls: a fresh ledger keeps it ok", rc == 0)
     check("stalls: this process's own cwd counts", o.processes_under(Path.cwd()) >= 1)
 
+# --- gate
+with tempfile.TemporaryDirectory() as d:
+    tree = Path(d)
+    ran: list[str] = []
+
+    def fake(cmd: str, log: Path) -> int:
+        ran.append(cmd)
+        log.write_text("compiling\nsrc/a.cpp:3:1: error: nested conditional\n" if "build" in cmd else "ok\n")
+        return 1 if "build" in cmd else 0
+
+    args = argparse.Namespace(tree=d, out=str(tree / "gate.md"), base="HEAD", precheck=["fmt {files}", "lint-all"],
+                              build=["do-build"], test=["do-test"], memory_gb=0)
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = o.cmd_gate(args, execute=fake)
+    summary = (tree / "gate.md").read_text()
+    check("gate: a failed build fails the gate", code == 1)
+    check("gate: summary names the failing stage", summary.startswith("GATE: FAIL at build"), summary.splitlines()[0])
+    check("gate: summary carries the error line", "nested conditional" in summary)
+    check("gate: {files} with no changed files skips that precheck", "fmt" not in " ".join(ran) and "lint-all" in ran, str(ran))
+    check("gate: stages after a failure do not run", "do-test" not in ran, str(ran))
+
+    args.build = ["ok"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = o.cmd_gate(args, execute=lambda c, log: (log.write_text("fine\n"), 0)[1])
+    check("gate: all stages green passes", code == 0 and (tree / "gate.md").read_text().startswith("GATE: PASS"))
+
+check("expand_files quotes names", o.expand_files("fmt {files}", ["a b.cpp", "c.cpp"]) == "fmt 'a b.cpp' c.cpp")
+check("expand_files without {files} keeps the command", o.expand_files("lint", []) == "lint")
+
+# --- wait-quiet
+loads = iter([20.0, 15.0, 5.0])
+with contextlib.redirect_stdout(io.StringIO()):
+    code = o.cmd_wait_quiet(argparse.Namespace(load=8.0, memory_gb=0, interval=1, timeout=0), sleep=lambda s: None,
+                            load=lambda: next(loads, 5.0), mem=lambda: 64.0)
+check("wait-quiet returns once the load drops", code == 0)
+with contextlib.redirect_stdout(io.StringIO()):
+    clock = iter(range(0, 10000, 100))
+    code = o.cmd_wait_quiet(argparse.Namespace(load=8.0, memory_gb=0, interval=1, timeout=250), sleep=lambda s: None,
+                            load=lambda: 30.0, mem=lambda: 64.0, now=lambda: next(clock))
+check("wait-quiet times out on a busy machine", code == 2)
+
+# --- CI polling guard
+check("guard: fast gh polling loop denied",
+      denied(o.guard_bash("while true; do gh run view 123; sleep 30; done", {})))
+check("guard: gh polling loop without sleep denied",
+      denied(o.guard_bash("until gh pr checks 63 | grep -q pass; do :; done", {})))
+check("guard: slow gh polling loop allowed",
+      o.guard_bash("while true; do gh run view 123; sleep 300; done", {}) is None)
+check("guard: gh run watch allowed", o.guard_bash("gh run watch 123", {}) is None)
+check("rules mention the gate helper", "gate --tree" in o.rules_text(o.Budget("", 4, 0, 8, 130)))
+
 print(f"\n{len(failures)} failure(s)" if failures else "\nall passed")
 sys.exit(1 if failures else 0)
