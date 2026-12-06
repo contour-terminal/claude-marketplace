@@ -1695,6 +1695,133 @@ try:
     ok("S8: 10 h is past 3x a 3 h median", 1, len(stepped([3, 3, 3], 10)))
     ok("S8: two samples are no median: the 6 h floor holds", 1, len(stepped([3, 3], 7)))
 
+    # 8. top priority and milestones: set --top, phase set --milestone, a milestone name as a ref.
+    k8, _ = kboard("k8")
+    rc, _, err = k(k8, "phase", "set", "P1", "--milestone", "P1a=2", "--milestone", "P1b=3")
+    ok("milestone: phase set --milestone, twice in one call", (0, ""), (rc, err))
+    ok("milestone: stored in plan order", [["P1a", "2"], ["P1b", "3"]], bd.load(k8).phases["P1"].milestones)
+    rc, _, err = k(k8, "phase", "set", "P1", "--milestone", "P2=3")
+    ok("milestone: a phase's id is refused", (1, True), (rc, "a phase has that id" in err))
+    rc, _, err = k(k8, "phase", "set", "P1", "--milestone", "P1c=9")
+    ok("milestone: a gate outside the plan is refused", (1, True), (rc, "has no task 9" in err))
+    rc, _, err = k(k8, "phase", "add", "P1a", "Clash")
+    ok("milestone: a new phase cannot take a milestone's name", (1, True), (rc, "is a milestone of P1" in err))
+    rc, _, err = k(k8, "set", "--why", "alone")
+    ok("top: --why without --top is a usage error", 2, rc)
+    rc, _, err = k(k8, "set", "--top", "P9")
+    ok("top: an unknown phase is refused", (1, True), (rc, "no such phase or milestone" in err))
+    rc, _, err = k(k8, "set", "--top", "P1a", "--why", "the owner's first")
+    ok("top: a milestone names its phase", (0, ["P1"], "the owner's first"),
+       (rc, bd.load(k8).top, bd.load(k8).top_why))
+    rc, out, _ = k(k8, "status")
+    ok("status: the top line comes first, with the current milestone",
+       "top: P1 P1a 0/2 · queued — the owner's first", out.splitlines()[0])
+    rc, out, _ = k(k8, "status", "P1a")
+    has("status P1a resolves to P1, with its milestone and the top mark", "P1 One: queued 0/3 · P1a 0/2 · top", out)
+    rc, _, err = k(k8, "start", "P1a.1")
+    ok("start P1a.1 starts P1.1", (0, True), (rc, bd.load(k8).tasks["P1.1"].start is not None))
+    k(k8, "done", "P1.1")
+    rc, _, err = k(k8, "done", "P1a.2", "--start-too")
+    ok("done P1a.2 closes P1.2", (0, ""), (rc, err))
+    b8 = bd.derive(bd.load(k8), kclock.now)
+    ok("milestone: P1a done, P1b is current", ("P1b", 0, 1), bd.current_milestone(b8, b8.phases["P1"]))
+    ok("milestone: spans cover after the previous gate up to and including its own",
+       [("P1a", ["1", "2"]), ("P1b", ["3"])],
+       [(name, [task.id for task in tasks]) for name, tasks in bd.milestone_spans(b8, b8.phases["P1"])])
+    ok("S11: a top phase nothing runs (ready)",
+       [("S11", "stale", "top phase P1 (P1b 0/1) has no running task — start its next task, block it, or change --top")],
+       [(s.code, s.severity, s.text) for s in bd.top_signals(b8)])
+    rc, out, _ = k(k8, "check")
+    has("check names S11", "top phase P1 (P1b 0/1) has no running task", out)
+    html8 = page.render(bd.load(k8), kclock.now)
+    has("page: the top phase's card carries a TOP badge", '<span class="badge top"', html8)
+    has("page: the card counts the current milestone", "P1b 0/1 · 2/3", html8)
+    ok("page: the top phase sorts first", ["P1", "P2"], [p.id for p in page.ordered_phases(bd.load(k8))])
+    k(k8, "set", "--top", "P2")
+    ok("page: ... whichever it is", ["P2", "P1"], [p.id for p in page.ordered_phases(bd.load(k8))])
+    has("markdown: the top phase says so", "P2 Two — TOP", page.render_markdown(bd.load(k8), kclock.now))
+    k(k8, "park", "P1", "--why", "night")
+    k(k8, "set", "--top", "P1")
+    ok("S11: a parked top phase is not flagged", [], bd.top_signals(bd.derive(bd.load(k8), kclock.now)))
+    rc, _, _ = k(k8, "set", "--top", "none")
+    ok("top: --top none clears", (0, []), (rc, bd.load(k8).top))
+    ok("the hooks speak of S11 and S13, never S12", ({"S11", "S13"}, set()),
+       ({"S11", "S13"} & bd.HOOK_SIGNALS, {"S12"} & bd.HOOK_SIGNALS))
+
+    # 9. reality checks: the worktree's processes (an injected lister) and its git files' mtimes.
+    real_now = t("2026-12-10 12:00:00")
+
+    def fake_tree(path: Path, at: datetime.datetime) -> Path:
+        (path / ".git" / "logs").mkdir(parents=True, exist_ok=True)
+        for name in ("HEAD", "index", "logs/HEAD"):
+            (path / ".git" / name).write_text("x\n")
+            os.utime(path / ".git" / name, (at.timestamp(), at.timestamp()))
+        return path
+
+    tree1 = fake_tree(tmp / "real" / "wt1", real_now - datetime.timedelta(days=9))
+    tree2 = fake_tree(tree1 / "nested", real_now - datetime.timedelta(days=9))
+    linked = tmp / "real" / "linked"
+    linked.mkdir(parents=True)
+    (linked / ".git").write_text(f"gitdir: {tree2 / '.git'}\n")
+    ok("git_dir_of: a .git file points at the worktree's git dir", tree2 / ".git", bd.git_dir_of(linked))
+
+    def real_rows(*extra: tuple) -> list[tuple]:
+        return list(BASE) + [("phase.set", "P1", {"worktree": str(tree1)}, "2026-12-01 08:00:00"),
+                             ("phase.set", "P2", {"worktree": str(tree2)}, "2026-12-01 08:00:00"),
+                             ("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
+                             ("task.start", "P2.1", {}, "2026-12-01 09:00:00"),
+                             ("task.done", "P2.1", {}, "2026-12-01 10:00:00"), *extra]
+
+    def real(rows: list[tuple], cwds: list[str] | None, now: datetime.datetime = real_now) -> list[tuple]:
+        return [(s.code, s.text) for s in bd.reality_signals(board_of(rows, now), now, cwds)]
+
+    ok("S12: a running phase with an idle worktree for 9 days",
+       [("S12", "P1 shows running but its worktree is idle 9 d 0 h — park it, or note why")],
+       real(real_rows(), []))
+    ok("S12: a process in the tree (a nested one counts for its own tree only)", ["S13"],
+       [code for code, _ in real(real_rows(), [str(tree1 / "src"), str(tree2 / "build")])])
+    ok("S12: a note within the limit says why", [],
+       real(real_rows(("note", "P1", {"text": "waits on review"}, "2026-12-10 10:30:00")), []))
+    night_rows = real_rows(("board.set", None, {"night": {"from": "22:00", "to": "08:00", "minutes": 240}}, "2026-12-01 08:00:00"),
+                           ("note", "P1", {"text": "x"}, "2026-12-10 18:00:00"))
+    ok("S12: 5 h idle is within the night's 8 h", [], real(night_rows, [], t("2026-12-10 23:00:00")))
+    ok("S12: ... but past the day's 3 h", ["S12"], [c for c, _ in real(night_rows, [], t("2026-12-10 21:30:00"))])
+    ok("S12, S13: off Linux (no lister) nothing", [], real(real_rows(), None))
+    ok("S13: a process in a ready phase's tree",
+       [("S13", "work in P2's worktree (1 process) but no running task — start the task (or a step) it belongs to, or unpark")],
+       [s for s in real(real_rows(), [str(tree2), str(tree1)]) if s[0] == "S13"])
+    os.utime(tree2 / ".git" / "logs" / "HEAD", ((real_now - datetime.timedelta(minutes=10)).timestamp(),) * 2)
+    ok("S13: a branch moved 10 minutes ago, no process",
+       ["work in P2's worktree (branch moved 10 m ago) but no running task — start the task (or a step) it belongs to, or unpark"],
+       [text for code, text in real(real_rows(), [str(tree1)]) if code == "S13"])
+    ok("S13: parked counts too", ["S13"],
+       [c for c, _ in real(real_rows(("task.start", "P2.2", {}, "2026-12-10 11:00:00"),
+                                     ("park", "P2", {"why": "night"}, "2026-12-10 11:10:00")), [str(tree1)]) if c == "S13"])
+    shared = list(BASE) + [("phase.set", "P1", {"worktree": str(tree2)}, "2026-12-01 08:00:00"),
+                           ("phase.set", "P2", {"worktree": str(tree2)}, "2026-12-01 08:00:00"),
+                           ("task.start", "P1.1", {}, "2026-12-10 11:00:00"),
+                           ("task.start", "P2.1", {}, "2026-12-01 09:00:00"), ("task.done", "P2.1", {}, "2026-12-01 10:00:00")]
+    ok("S13: a tree another of its phases runs in is covered", [], real(shared, [str(tree2)]))
+    rboard = tmp / "real" / "board"
+    rboard.mkdir()
+    via = bd.signals(rboard, board_of(real_rows(), real_now), real_now, with_git=False, processes=lambda: [str(tree2)])
+    ok("signals: the injected lister feeds S13", True, any(s.code == "S13" and s.ref == "P2" for s in via))
+    s13 = bd.Signal("S13", "stale", "work", "P2")
+    s1 = bd.Signal("S1", "stale", "unpublished")
+    ok("said_once: S13 the first time", ["S1", "S13"], [s.code for s in bd.said_once(rboard, [s1, s13], real_now)])
+    ok("said_once: not again within the hour", ["S1"],
+       [s.code for s in bd.said_once(rboard, [s1, s13], real_now + datetime.timedelta(minutes=59))])
+    ok("said_once: again after it", ["S13"], [s.code for s in bd.said_once(rboard, [s13], real_now + datetime.timedelta(minutes=61))])
+    ok("said_once: per phase", ["P1"], [s.ref for s in bd.said_once(rboard, [bd.Signal("S13", "stale", "w", "P1")], real_now)])
+    with bd.locked(rboard):
+        ok("said_once: a busy store says no S13 (fails quiet)", [],
+           bd.said_once(rboard, [bd.Signal("S13", "stale", "w", "P5")], real_now))
+    listed = bd.proc_cwds()
+    ok("proc_cwds: a list on Linux, None elsewhere", True,
+       isinstance(listed, list) if sys.platform.startswith("linux") else listed is None)
+    own = bd.ancestors(os.getpid())
+    ok("ancestors: this process and its parent", True, {os.getpid(), os.getppid()} <= own or not sys.platform.startswith("linux"))
+
     os.environ["PATH"] = saved_path
 except StopIteration:
     pass

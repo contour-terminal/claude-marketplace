@@ -57,6 +57,9 @@ $B phase set P5 --pr isoline#32 --eta "2026-12-01 18:00:00" --ledger <worktree>/
 | … until a PR or issue | `$B block P6.16 "needs the fix" --until-pr owner/repo#N` (or `--until-issue`; `--until "TEXT"` is shown) |
 | it no longer waits | `$B unblock P6.16` (its open blocks, not its tasks') or `$B unblock B14 --ref P6.16` |
 | a lane set aside (night) | `$B park P21 --until 08:00 --why "night rule"` … `$B unpark P21` |
+| the owner's top priority | `$B set --top P21 [--top P5] [--why "owner, 12-06"]`; `$B set --top none` clears |
+| a phase split into milestones | `$B phase set P21 --milestone P21a=14 --milestone P21b=21` (each ends at its gate task; `P21a=` removes) |
+| S12's idle limit | `$B set --idle-limit 3h` (the default; 8 h inside the night window) |
 | a phase merges | `$B land P11 --pr isoline#22 [--commit b536e2cc]` |
 | work is dropped | `$B drop P7.7 "GCS moves to P6"` (a task or a phase) |
 | a decision | `$B decide "go easy on RAM" [--by owner\|ruling\|controller] [--phase P5]` |
@@ -68,6 +71,17 @@ $B phase set P5 --pr isoline#32 --eta "2026-12-01 18:00:00" --ledger <worktree>/
 - Several events in one turn chain with `&&` in one Bash call. Each prints one line; the last
   prints the `publish:` line.
 - A refusal is one line and exit 1, and nothing is written. Read it; do not retry blindly.
+- **A lane's state change said in conversation is a board event in the same turn.** Parking a lane
+  (`park`), resuming it (`unpark` or `start`), naming a top priority (`set --top`) and splitting a
+  phase into milestones (`phase set --milestone`) are each one command, run in the turn you say
+  them — a board that only the conversation corrected shows phases running that nothing runs.
+- **Starting work on a task means `start`, before or in the same turn as the dispatch** — gate and
+  integration work included: the gate task's `start`, then a `step` under it for each part. A phase
+  whose agent is busy but whose board shows no running task reads as "ready", and S13 says so.
+- **A milestone name is a ref:** `status P21a`, `start P21a.14` and `--top P21a` all mean its phase
+  (P21, P21.14). `status` and the card show the current — first unfinished — milestone with its own
+  count (`P21a 14/15`); `status` prints `top: …` first, and the page badges the top phase and sorts
+  it first.
 - **Lane sessions** (other worktrees) run with `STATUS_BOARD_BY=lane` and may only `note` and
   `block`; the controller runs everything else that writes (`undo`, `sync`, `import`, `published`,
   `render --out` and `attach --out` included).
@@ -141,9 +155,26 @@ A hook is silent when the board is current, and in any session not attached. It 
 is a silent exit 0. Signals: S1
 unpublished, S2 ledger drift, S3 no event for 90 min while phases run (4 h at night,
 `set --silence 90m --night 22:30-08:00=4h`), S4 an overdue ETA, S5 a task with no event for 8 h,
-S6 a branch that moved after its phase's last event, S7 the tool marked missing. `check` and `tick`
-add S8 an overlong step, S9 a block open over 12 h, S10 a block on a finished ref; the hooks never
-raise those.
+S6 a branch that moved after its phase's last event, S7 the tool marked missing, **S11** (stale) a
+top phase that nothing runs, blocks or parks, **S13** (stale) work in a phase's worktree — a
+process there, or its branch moved within the hour — while the board shows it ready or parked.
+`check` and `tick` add S8 an overlong step, S9 a block open over 12 h, S10 a block on a finished
+ref, and **S12** a phase shown running whose worktree has no process and no change (HEAD, index,
+reflog, ledgers, or a note) for the idle limit; the hooks never raise those.
+
+| Signal | Severity | Hook | Fires when | Fix |
+|---|---|---|---|---|
+| S11 | stale | yes | a `--top` phase is ready or queued | `start` its next task, `block` it, or change `--top` |
+| S12 | warn | no | running, but its worktree is idle past `--idle-limit` | `park` it, or `note` why |
+| S13 | stale | yes, once per phase an hour | processes in its worktree, or its branch moved in the last hour, but it is ready or parked | `start` the task (or a `step`), or `unpark` |
+
+S12 and S13 read the phase's `worktree`: on Linux, `/proc` for this user's processes whose cwd is
+inside it (bar the asking session's own ancestors and idle shells), and the mtimes of its git dir's
+`HEAD`, `index` and `logs/HEAD` — no git process, so a hook affords them (a few ms). Elsewhere they
+are skipped, and any error is no signal. Phases sharing one worktree count as running when one of
+them is. The once-an-hour throttle is the hooks' only (`check` always reports): a parked tree the
+controller is rebasing blocks one turn an hour, not every turn; when each S13 was last said lives in
+the board's `sync.json`.
 
 ## Check-ins: `$B tick`
 
@@ -189,6 +220,9 @@ it, then copy `STATUS.md` and the old time log to `<board dir>/archive/`.
 `block.data`: `until` (text), `until_ref` (`pr:owner/repo#N` | `issue:owner/repo#N`). `unblock.data`:
 `holder`, `what` (for the log line). `followup.add.data.tracks`: `owner/repo#N`. New types: `park`
 (`until`, `why`) and `unpark` on a phase or task ref.
+`board.set.data`: `top` (phase ids; `[]` clears), `top_why`, `idle_limit` (minutes).
+`phase.add`/`phase.set.data.milestones`: `[[name, gate task id], …]`, merged by name (an empty gate
+removes one).
 
 ## Rules
 

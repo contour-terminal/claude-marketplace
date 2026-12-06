@@ -52,6 +52,13 @@ briefed and watched**.
 - **When a lane merges, resume what it unblocked in the same turn.** A parked lane nobody restarts
   is a day lost.
 
+### Lanes on a status board
+
+With a `/status-board`, parking, resuming and the top lane are board events in the same turn you
+decide them: `park`, `unpark` (or `start`), `set --top`. A milestone inside a phase is
+`phase set --milestone`, and integration or gate work is a `start` (or a `step`) before the
+dispatch. The board's S11–S13 signals catch the drift when one is missed.
+
 ## 2. Gates in tiers
 
 | When | What runs |

@@ -124,6 +124,7 @@ details[open].landed-group > summary h3::before, .phase[open] > summary .nm::bef
 .badge { display:inline-block; white-space:nowrap; font-size:.64rem; font-weight:700; line-height:1.5; letter-spacing:.05em; text-transform:uppercase; padding:0 .45rem; border-radius:999px; border:1px solid currentColor; vertical-align:.12em; margin-left:4px; }
 .badge.running { color:var(--running); } .badge.blocked { color:var(--blocked); } .badge.ready { color:var(--ready); }
 .badge.waiting, .badge.queued, .badge.dropped, .badge.parked { color:var(--todo); } .badge.landed { color:var(--done); }
+.badge.top { color:var(--blocked); }
 .pbody { border-top:1px solid var(--rule); padding:8px 12px 12px; min-width:0; display:grid; gap:8px; }
 .hint { margin:0; font-size:.82rem; color:var(--muted); font-style:italic; }
 .goal { margin:0; font-size:.9rem; color:var(--muted); max-width:70ch; }
@@ -403,6 +404,10 @@ def phase_time(phase: bd.Phase) -> str:
 def row(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
     done, total = bd.counts(b, phase)
     count = f"{done}/{total}" if total else ("no plan" if phase.landed else "no plan yet")  # a roadmap-only row
+    milestone = bd.milestone_text(b, phase)
+    if milestone:
+        count = f"{milestone} · {count}"
+    top = ' <span class="badge top" title="the owner\'s top priority">top</span>' if phase.id in b.top else ""
     silent = phase.state == "running" and phase.last_at and (now - phase.last_at).total_seconds() > bd.silence_limit(b, now) * 60
     if phase.state == "landed":
         age_html = '<span class="ago age">✓</span>'
@@ -414,7 +419,7 @@ def row(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
     merged = b.prs.get(phase.pr or "")
     pr_html = f'{e(pr)}{" ✓" if merged and merged.state == "merged" else ""}' if pr else ""
     return (f'<details class="phase {phase.state}" id="{bd.anchor(phase.id)}"><summary>'
-            f'<span class="nm"><span class="pid">{e(phase.id)}</span> {e(phase.name)} <span class="badge {phase.state}">{phase.state}</span></span>'
+            f'<span class="nm"><span class="pid">{e(phase.id)}</span> {e(phase.name)} <span class="badge {phase.state}">{phase.state}</span>{top}</span>'
             f'<span class="mt">{meter(b, phase)}<span class="cnt">{count}</span></span>'
             f'<span class="tm" title="active time">{phase_time(phase)}</span>{age_html}'
             f'{sub_line(b, phase, now)}<span class="pr">{pr_html}</span></summary>{body(b, phase, now)}</details>')
@@ -818,10 +823,16 @@ def footer(b: bd.Board, now: datetime.datetime) -> str:
             '<dt>≈</dt><dd>estimated from git or ordering, not logged.</dd></dl></footer>')
 
 
+def ordered_phases(b: bd.Board) -> list[bd.Phase]:
+    """The phases in page order: the top phases first, then by --order, then as added."""
+    ids = list(b.phases)
+    return sorted(b.phases.values(), key=lambda p: (p.id not in b.top, p.order if p.order is not None else 10**6, ids.index(p.id)))
+
+
 def render(b: bd.Board, now: datetime.datetime) -> str:
     """The whole page for a fold; derives it at `now` first."""
     bd.derive(b, now)
-    ordered = sorted(b.phases.values(), key=lambda p: (p.order if p.order is not None else 10**6, list(b.phases).index(p.id)))
+    ordered = ordered_phases(b)
     side = [p for p in ordered if p.group == "side"]
     phases = [p for p in ordered if p.group != "side"]
     title = f"{(b.name or 'Run').capitalize()} Status Board"
@@ -882,6 +893,11 @@ def _md_phase(b: bd.Board, phase: bd.Phase) -> list[str]:
         detail = "waiting" if phase.state == "waiting" else ""
         if total:
             detail += (", " if detail else "") + f"{done}/{total}"
+        milestone = bd.milestone_text(b, phase)
+        if milestone:
+            detail += f", {milestone}"
+        if phase.id in b.top:
+            detail = f"TOP, {detail}" if detail else "TOP"
         why = _md_why(b, phase.id) if phase.state in ("blocked", "waiting") else None
         if why:
             detail += (": " if detail else "") + why
@@ -899,7 +915,7 @@ def _md_phase(b: bd.Board, phase: bd.Phase) -> list[str]:
 def render_markdown(b: bd.Board, now: datetime.datetime) -> str:
     """The board as a Markdown list, one state emoji per item (MARKDOWN_LEGEND). Derives it at `now` first."""
     bd.derive(b, now)
-    ordered = sorted(b.phases.values(), key=lambda p: (p.order if p.order is not None else 10**6, list(b.phases).index(p.id)))
+    ordered = ordered_phases(b)
     phases = [p for p in ordered if not p.dropped]
     landed = sum(1 for p in phases if p.landed)
     done = total = 0
