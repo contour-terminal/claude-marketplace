@@ -5,6 +5,8 @@ Subcommands:
   rules     print the rule block every background dispatch carries
   wait-pid  wait for a process by PID (never by pattern), then show a log's tail
   stalls    report worktrees with nothing running and nothing changed lately
+  gate      run a gate (precheck on changed files, build, tests) and write a short summary file
+  wait-quiet  wait until the machine is quiet enough to measure (load and memory)
   guard     the plugin's PreToolUse hooks (pre-bash, pre-agent); always fails open
 
 Linux for `stalls` (it reads /proc); the rest is portable.
@@ -53,6 +55,15 @@ def rules_text(budget: Budget) -> str:
             "- **Kill only by recorded PID**, never by name or pattern.",
             "- **Gates in tiers:** after each fix → the touched tests + lint + format; the full suite once, at the end of the task; "
             "never re-run a tier that already passed on the same code.",
+            "- **Precheck before every build:** run the formatter, the linter and the static checks on your changed files only "
+            "(`gate --precheck`, or by hand) — a style error must cost seconds, not a full build.",
+            f"- **Run each gate as ONE background command** — `python3 {SCRIPT} gate --tree . --out SUMMARY.md --precheck CMD "
+            "--build CMD --test CMD` with run_in_background — then end your turn: you are woken once, when it exits. "
+            "No monitors, no polling, no \"still building\" turns. Read only SUMMARY.md (and grep the logs it names).",
+            "- **Tests never hang:** every wait, join and spin in a test you write has a deadline of seconds; on a miss it fails "
+            "(and unblocks what it waits on), it does not run into the suite's timeout.",
+            "- **Progress lines:** append one line to the ledger at each milestone (design chosen, first build, first green, "
+            "measurement) so a successor resumes from it without re-reading.",
             "- **Timeouts under load:** re-run a timed-out test alone before calling it a failure; never raise a timeout.",
             f"- **Hand over at ~{budget.handover_k}k context:** commit (WIP is fine), push, write one handover line "
             "(done / left / gates / head), then stop.",
@@ -172,10 +183,135 @@ def cmd_stalls(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# gate — one background command per gate; the agent reads only its summary.
+
+ERROR_LINE = re.compile(r"(\berror\b[:\]]|^FAILED: |\*\*\*Failed|\bTimeout\b|Test Failed|^\s*\d+ - \S+ \(|FAIL(ED)?\b|SUMMARY: \w+Sanitizer)")
+
+
+def changed_files(tree: Path, base: str, run=None) -> list[str]:
+    """Files changed since BASE (committed, staged or not), that still exist."""
+    import subprocess
+
+    run = run or (lambda cmd: subprocess.run(cmd, cwd=tree, capture_output=True, text=True).stdout)
+    names: set[str] = set()
+    for cmd in (["git", "diff", "--name-only", f"{base}...HEAD"], ["git", "diff", "--name-only", "HEAD"]):
+        names.update(line.strip() for line in run(cmd).splitlines() if line.strip())
+    return sorted(n for n in names if (tree / n).is_file())
+
+
+def expand_files(command: str, files: list[str]) -> str | None:
+    """Substitutes {files}; None when the command needs files and there are none."""
+    import shlex
+
+    if "{files}" not in command:
+        return command
+    if not files:
+        return None
+    return command.replace("{files}", " ".join(shlex.quote(f) for f in files))
+
+
+def memory_available_gb(meminfo: Path = Path("/proc/meminfo")) -> float:
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / (1024 * 1024)
+    except OSError:
+        pass
+    return float("inf")
+
+
+@dataclass
+class Stage:
+    name: str
+    command: str
+    status: str = "skipped"  # pass | fail | skipped
+    seconds: int = 0
+    log: str = ""
+    errors: list[str] | None = None
+
+
+def run_stage(stage: Stage, tree: Path, log: Path, execute=None, now=time.monotonic) -> Stage:
+    import subprocess
+
+    def default(cmd: str, logfile: Path) -> int:
+        with logfile.open("w") as out:
+            return subprocess.run(["bash", "-c", cmd], cwd=tree, stdout=out, stderr=subprocess.STDOUT).returncode
+
+    execute = execute or default
+    start = now()
+    code = execute(stage.command, log)
+    stage.seconds = int(now() - start)
+    stage.log = str(log)
+    stage.status = "pass" if code == 0 else "fail"
+    if code != 0:
+        stage.errors = [line for line in log_tail(log, 100000, None) if ERROR_LINE.search(line)][:25] or [
+            "(no error line matched; the log's last lines:)",
+            *log_tail(log, 8, None),
+        ]
+    return stage
+
+
+def summary_text(stages: list[Stage], tree: Path) -> str:
+    failed = next((s for s in stages if s.status == "fail"), None)
+    head = f"GATE: {'FAIL at ' + failed.name if failed else 'PASS'}  ({tree})"
+    lines = [head, ""]
+    for s in stages:
+        lines.append(f"- {s.name}: {s.status} in {s.seconds} s" + (f" — log {s.log}" if s.log else "") + f" — `{s.command}`")
+    if failed:
+        lines += ["", f"First error lines of {failed.name} (grep the log for more):"]
+        lines += [f"    {e}" for e in (failed.errors or ["(no line matched; read the log's tail)"])]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_gate(args: argparse.Namespace, execute=None, sleep=time.sleep, mem=memory_available_gb) -> int:
+    tree = Path(args.tree).resolve()
+    out = Path(args.out).resolve()
+    logs = out.with_suffix("")
+    files = changed_files(tree, args.base) if any("{files}" in c for c in args.precheck) else []
+    stages = [Stage("precheck", c) for c in args.precheck]
+    stages += [Stage("build", c) for c in args.build] + [Stage("test", c) for c in args.test]
+    for index, stage in enumerate(stages):
+        command = expand_files(stage.command, files)
+        if command is None:
+            stage.status = "skipped"
+            continue
+        stage.command = command
+        while args.memory_gb and mem() < args.memory_gb:
+            sleep(30)
+        run_stage(stage, tree, Path(f"{logs}.{index}-{stage.name}.log"), execute)
+        if stage.status == "fail":
+            break
+    out.write_text(summary_text(stages, tree))
+    print(out.read_text(), end="")
+    return 1 if any(s.status == "fail" for s in stages) else 0
+
+
+# ---------------------------------------------------------------------------
+# wait-quiet — measurements wait for a quiet machine instead of an open-ended "later".
+
+
+def load_average() -> float:
+    return os.getloadavg()[0]
+
+
+def cmd_wait_quiet(args: argparse.Namespace, sleep=time.sleep, load=load_average, mem=memory_available_gb, now=time.monotonic) -> int:
+    start = now()
+    while load() > args.load or (args.memory_gb and mem() < args.memory_gb):
+        if args.timeout and now() - start >= args.timeout:
+            print(f"wait-quiet: still busy after {int(now() - start)} s (load {load():.1f}, {mem():.0f} GB available)")
+            return 2
+        sleep(args.interval)
+    print(f"wait-quiet: quiet after {int(now() - start)} s (load {load():.1f}, {mem():.0f} GB available)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # guard — PreToolUse hooks. Fail open: any trouble allows.
 
 WAIT_LOOP = re.compile(r"\b(until|while)\b")
 PATTERN_PGREP = re.compile(r"\b(pgrep|pkill)\b[^|;&]*\s-[a-zA-Z]*f")
+CI_POLL = re.compile(r"\bgh\s+(run\s+(view|list)|pr\s+(checks|view)|api)\b")
+SHORT_SLEEP = re.compile(r"\bsleep\s+(\d+)\b")
 REBASE_EXEC = re.compile(r"\bgit\b[^|;&]*\brebase\b[^|;&]*(\s--exec\b|\s-x\s)")
 BUILDISH = re.compile(r"\b(cmake|ctest|ninja|make|cargo|meson|bazel|gradle|npm test|pytest|build|gates?)\b", re.I)
 READ_ONLY_AGENTS = {
@@ -210,6 +346,14 @@ def guard_bash(command: str, env: dict[str, str]) -> str | None:
             "(or ends on the wrong process). Record the PID when you start the job (`$!`) and wait on it: "
             f"`python3 {SCRIPT} wait-pid PID --log FILE`."
         )
+    if WAIT_LOOP.search(command) and CI_POLL.search(command):
+        sleeps = [int(n) for n in SHORT_SLEEP.findall(command)]
+        if not sleeps or min(sleeps) < 120:
+            return deny(
+                "A loop that polls GitHub (`gh run`/`gh pr checks`/`gh api`) faster than every 2 minutes burns the shared "
+                "5,000-requests-an-hour budget every agent and the controller draw on. Wait with one `gh run watch RUN_ID` "
+                "(run_in_background), or poll at most every 2 minutes, or schedule a check-in instead."
+            )
     if REBASE_EXEC.search(command) and env.get("CLAUDE_ORCHESTRATE_ALLOW_REBASE_EXEC") != "1":
         return deny(
             "Commands under `git rebase --exec` inherit GIT_DIR/GIT_WORK_TREE; a test that runs git there once rewrote "
@@ -279,11 +423,33 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--idle-min", type=int, default=15)
     s.add_argument("--watch", action="append", default=[], help="extra files whose mtime counts as activity (logs, ledgers)")
 
+    t = sub.add_parser("gate", help="run precheck, build and tests; write a short summary file")
+    t.add_argument("--tree", default=".")
+    t.add_argument("--out", required=True, help="summary file; stage logs go beside it")
+    t.add_argument("--base", default="origin/HEAD", help="ref the changed files are taken against (for {files})")
+    t.add_argument("--precheck", action="append", default=[], help="command; {files} becomes the changed files")
+    t.add_argument("--build", action="append", default=[])
+    t.add_argument("--test", action="append", default=[])
+    t.add_argument("--memory-gb", type=int, default=0, help="wait for this much available memory before each stage")
+
+    q = sub.add_parser("wait-quiet", help="wait until the 1-minute load and available memory allow a measurement")
+    q.add_argument("--load", type=float, default=max(2.0, (os.cpu_count() or 4) / 4))
+    q.add_argument("--memory-gb", type=int, default=0)
+    q.add_argument("--interval", type=float, default=60.0)
+    q.add_argument("--timeout", type=float, default=0.0, help="seconds; 0 waits forever")
+
     g = sub.add_parser("guard", help="PreToolUse hook")
     g.add_argument("--hook", choices=["pre-bash", "pre-agent"], required=True)
 
     args = p.parse_args(argv)
-    return {"rules": cmd_rules, "wait-pid": cmd_wait_pid, "stalls": cmd_stalls, "guard": cmd_guard}[args.cmd](args)
+    return {
+        "rules": cmd_rules,
+        "wait-pid": cmd_wait_pid,
+        "stalls": cmd_stalls,
+        "gate": cmd_gate,
+        "wait-quiet": cmd_wait_quiet,
+        "guard": cmd_guard,
+    }[args.cmd](args)
 
 
 if __name__ == "__main__":
