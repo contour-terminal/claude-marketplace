@@ -138,6 +138,9 @@ details[open].landed-group > summary h3::before, .phase[open] > summary .nm::bef
 ol.tasks { list-style:none; margin:0; padding:0; display:grid; gap:2px; }
 ol.tasks li { display:grid; grid-template-columns:3.2rem minmax(0,1fr) auto; gap:.6rem; padding:5px 4px; border-radius:6px; align-items:baseline; }
 ol.tasks li.earlier { display:block; font-size:.85rem; color:var(--done); padding:5px 4px; }
+ol.tasks li.earlier details.closed > summary { cursor:pointer; }
+ol.tasks li.lt.done .tn::before { content:"✓ "; } ol.tasks li.lt.dropped .tn::before { content:"✕ "; } ol.tasks li.lt.queued .tn::before { content:"○ "; } ol.tasks li.lt.ready .tn::before { content:"○ "; }
+ol.tasks li.earlier details.closed > ol.tasks { margin-top:4px; color:var(--ink); font-size:1rem; }
 ol.tasks li.running { background:var(--running-bg); } ol.tasks li.blocked { background:var(--blocked-bg); }
 ol.tasks li:target { outline:2px solid var(--accent); }
 .tn { font-family:var(--font-mono); font-size:.8rem; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -506,19 +509,20 @@ def task_li(b: bd.Board, task: bd.Task, now: datetime.datetime, held: int = 1) -
             f'<span class="tt">{e(task.title or task.id)}{extra}{detail}</span><span class="tr">{e(task_right(b, task, now))}</span></li>')
 
 
-def linked_anchors(b: bd.Board) -> set[str]:
-    """The task anchors a blocker phrase links to: a task left off the page keeps its anchor if linked."""
-    return {link for link in (bd.target_phrase(bl.target)[1] for bl in b.all_blockers) if link}
-
-
-def kept_anchors(b: bd.Board, tasks: list[bd.Task]) -> str:
-    linked = linked_anchors(b)
-    return "".join(f'<span id="{bd.anchor(t.ref)}"></span>' for t in tasks if bd.anchor(t.ref) in linked)
+def light_li(b: bd.Board, task: bd.Task, now: datetime.datetime) -> str:
+    """A done, dropped or not-started task: its number, title and, for a done one, its time. The state
+    is the row's class, drawn as its mark; it is not written out a second time."""
+    right = task_right(b, task, now) if task.state in ("done", "dropped") else ""
+    tr = f'<span class="tr">{e(right)}</span>' if right else ""
+    number = task.id if not task.extra else "+"
+    return (f'<li id="{bd.anchor(task.ref)}" class="{task.state} lt"><span class="tn">{e(number)}</span>'
+            f'<span class="tt">{e(task.title or task.id)}</span>{tr}</li>')
 
 
 def tasks_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
-    """A running phase's open tasks in full; any other phase's as a count and the next task's title (its
-    row already says what holds it). Done and dropped ones only as a count."""
+    """Every task of a phase, whatever its state: the open ones in full, the done and dropped ones folded
+    under their count, so a long phase stays short until it is opened. The owner reads the page to see
+    what a phase consists of, not only what it has left."""
     tasks = [b.tasks[r] for r in phase.tasks]
     if not tasks:
         return ""
@@ -528,20 +532,17 @@ def tasks_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
     if closed:
         done = sum(1 for t in closed if t.state == "done")
         dropped = f" · ✕ {len(closed) - done} dropped" if len(closed) > done else ""
-        head = f'<li class="earlier">✓ {done} done{dropped}{kept_anchors(b, closed)}</li>'
-    if phase.state != "running":
-        if rest:
-            nxt = rest[0]
-            head += (f'<li class="earlier">○ {len(rest)} to go · next: {e(nxt.id if not nxt.extra else "+")} '
-                     f'{e(nxt.title or nxt.id)}{kept_anchors(b, rest)}</li>')
-        return f'<ol class="tasks">{head}</ol>'
+        rows = "".join(light_li(b, t, now) for t in closed)
+        head = (f'<li class="earlier"><details class="closed"><summary>✓ {done} done{dropped}</summary>'
+                f'<ol class="tasks">{rows}</ol></details></li>')
     items, i = [], 0
     while i < len(rest):
         key = blocked_by(b, rest[i])
         run = 1
         while key and i + run < len(rest) and blocked_by(b, rest[i + run]) == key:
             run += 1
-        items.append(task_li(b, rest[i], now, run))
+        plain = rest[i].state in ("queued", "ready") and not key
+        items.append(light_li(b, rest[i], now) if plain else task_li(b, rest[i], now, run))
         items += [task_li(b, t, now, 0) for t in rest[i + 1:i + run]]
         i += run
     return f'<ol class="tasks">{head}{"".join(items)}</ol>'
@@ -592,7 +593,7 @@ def notes_html(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
 
 
 def body(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
-    """A phase's detail. A landed or dropped phase is history: its totals only, no task list and no strip."""
+    """A phase's detail. A landed or dropped phase is history: its totals and its folded task list, no strip."""
     idle = sum((i.until - i.since).total_seconds() for i in idle_spans(phase))
     fixes = sum(b.tasks[r].fix_rounds for r in phase.tasks)
     kv = [("Active", bd.short_hours(phase.active)), ("Agent-hours", bd.short_hours(phase.agent))]
@@ -610,7 +611,7 @@ def body(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
     if phase.branch and not closed:
         kv_html += f"<div><dt>Branch</dt><dd><code>{e(phase.branch)}</code></dd></div>"
     if closed:
-        return f'<div class="pbody"><dl class="kv">{kv_html}</dl>{kept_anchors(b, [b.tasks[r] for r in phase.tasks])}</div>'
+        return f'<div class="pbody"><dl class="kv">{kv_html}</dl>{tasks_html(b, phase, now)}</div>'
     goal = f'<p class="goal">{e(phase.goal)}</p>' if phase.goal else ""
     strip = strip_html(b, phase, now) if phase.state == "running" else ""  # the others are as compact as a waiting one
     return (f'<div class="pbody">{goal}{chips(b, phase)}<dl class="kv">{kv_html}</dl>'

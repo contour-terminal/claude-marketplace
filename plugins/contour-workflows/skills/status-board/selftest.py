@@ -45,7 +45,7 @@ import page  # noqa: E402
 import importer  # noqa: E402
 
 NOW = datetime.datetime(2026, 12, 1, 17, 10, 0)
-PAGE_BUDGET = 150 * 1024
+PAGE_BUDGET = 256 * 1024  # every phase lists every task (owner, 2026-12-08); ~36 KB gzipped on the live board
 
 passed = failed = 0
 skipped: list[str] = []
@@ -329,7 +329,7 @@ finally:
     bd.STEP_KINDS = real_step_kinds
 ok("every step kind maps to itself", list(bd.STEP_KINDS), [bd.step_kind(k) for k in bd.STEP_KINDS])
 
-# Open-task lists are a running phase's only: a waiting, blocked or ready one shows a count and its next task.
+# Every phase lists every task: open ones in full, done and dropped ones folded under their count.
 rows = BASE + [("task.start", "P1.1", {}, "2026-12-01 09:00:00"),
                ("phase.set", "P1", {"needs": ["P2"], "need_tasks": ["2", "3"]}, "2026-12-01 09:00:00"),
                ("phase.add", "P3", {"name": "Three", "needs": ["P1"]}, "2026-12-01 09:00:00"),
@@ -342,14 +342,15 @@ structure_html = page.render(structure, NOW)
 p1_html = structure_html[structure_html.find('id="p1"'):structure_html.find('</details>', structure_html.find('id="p1"'))]
 ok("a running phase lists its open tasks; a run one need holds names its blocker once", (3, True, 1),
    (len(re.findall(r'<li id="p1-t', p1_html)), "holds the next 1 too" in p1_html, p1_html.count('<span class="tnote">')))
-for pid, state, line in (("P2", "blocked", "1 to go · next: 2 y"), ("P3", "waiting", "2 to go · next: 1 first of three")):
+for pid, state, title, rows in (("P2", "blocked", "y", 1), ("P3", "waiting", "first of three", 2)):
     html_of = structure_html[structure_html.find(f'id="{pid.lower()}"'):]
-    html_of = html_of[:html_of.find("</details>")]
-    ok(f"a {state} phase's unstarted tasks are a count and the next task's title", (state, True, 0),
-       (bd.derive(structure, NOW).phases[pid].state, line in html_of, len(re.findall(rf'<li id="{pid.lower()}-t', html_of))))
+    html_of = html_of[:html_of.find('</div></details>')]
+    ok(f"a {state} phase lists every unstarted task by title", (state, True, rows, False),
+       (bd.derive(structure, NOW).phases[pid].state, title in html_of, len(re.findall(rf'<li id="{pid.lower()}-t\d+" class="(?:queued|ready|blocked)', html_of)),
+        "to go · next: " in html_of))
 
 p2_html = structure_html[structure_html.find('id="p2"'):]
-p2_html = p2_html[:p2_html.find("</details>")]
+p2_html = p2_html[:p2_html.find("</div></details>")]
 ok("a blocked phase is compact: no task strip, only its newest note", (False, True, False),
    ('class="strip"' in p2_html, "newest note" in p2_html, "older note" in p2_html))
 
@@ -531,8 +532,8 @@ def state_bytes(html_text: str, state: str) -> int:
 timeline_bytes = len(re.search(r'<section aria-label="Timeline".*?</section>', synthetic_html, re.S).group(0))
 ok("the synthetic page weighs what the live one did where it is heaviest (blocked phases ≥ 9 KB, timeline ≥ 14 KB)",
    (True, True), (state_bytes(synthetic_html, "blocked") >= 9000, timeline_bytes >= 14000))
-ok(f"synthetic page {size // 1024} KB is at most 100 KB (headroom under the {PAGE_BUDGET // 1024} KB budget)", True,
-   size <= 100 * 1024)
+ok(f"synthetic page {size // 1024} KB is at most 200 KB (headroom under the {PAGE_BUDGET // 1024} KB budget)", True,
+   size <= 200 * 1024)
 check_page(synthetic_html, "synthetic page", synthetic.hash, ("p1", "p29", "decisions"))
 decisions_html = synthetic_html[synthetic_html.find('id="decisions"'):synthetic_html.find('id="followups"')]
 ok("the page holds the latest 25 decisions, no more", 25, decisions_html.count("<li><time>"))
@@ -546,11 +547,12 @@ def phase_html(html_text: str, pid: str) -> str:
 
 
 p1_html = phase_html(synthetic_html, "P1")
-ok("a landed phase: no task list and no strip, only the row and its totals", (False, False, True),
-   ('class="tasks"' in p1_html, 'class="strip"' in p1_html, "Tasks</dt><dd>16/16" in p1_html))
+ok("a landed phase: its totals and every task folded under its count, no strip", (True, True, 16, False, True),
+   ('<details class="closed"><summary>✓ 16 done' in p1_html, 'class="tasks"' in p1_html,
+    len(re.findall(r'<li id="p1-t\d+" class="done lt"', p1_html)), 'class="strip"' in p1_html, "Tasks</dt><dd>16/16" in p1_html))
 p12_html = phase_html(synthetic_html, "P12")
-ok("a running phase: its done tasks collapse to a count", (True, False),
-   ("✓ 8 done" in p12_html, 'id="p12-t1"' in p12_html))
+ok("a running phase: its done tasks are folded under their count, each still listed", (True, True),
+   ('<summary>✓ 8 done</summary>' in p12_html, 'id="p12-t1" class="done lt"' in p12_html))
 
 
 # =================================================================================================
@@ -1117,10 +1119,11 @@ try:
     has("P19's row says what unblocked it", "T12 unblocked by P11 merge · 10:49", html_text)
     has("P7.19's row says its clock stopped", "(clock stopped)", html_text)
     p5b_html = phase_html(html_text, "P5b")
-    ok("a blocked phase's unstarted tasks are a count and the next task's title, no task rows", (True, 0, 0),
-       ("to go · next: " in p5b_html, p5b_html.count('<span class="tnote">'), len(re.findall(r'<li id="p5b-t', p5b_html))))
-    ok("P1 landed: its row holds totals, no task list", (True, False),
-       ("Tasks</dt><dd>11/11" in phase_html(html_text, "P1"), 'class="tasks"' in phase_html(html_text, "P1")))
+    ok("a blocked phase lists its tasks, no count line", (False, True),
+       ("to go · next: " in p5b_html, len(re.findall(r'<li id="p5b-t', p5b_html)) > 0))
+    ok("P1 landed: its row holds totals and its 11 tasks, folded", (True, True, 11),
+       ("Tasks</dt><dd>11/11" in phase_html(html_text, "P1"), '<details class="closed">' in phase_html(html_text, "P1"),
+        len(re.findall(r'<li id="p1-t', phase_html(html_text, "P1")))))
     golden = ACCEPTANCE / "rows.golden"
     rows_text = "\n".join(parser.rows) + "\n"
     if os.environ.get("STATUS_BOARD_UPDATE_GOLDEN"):
