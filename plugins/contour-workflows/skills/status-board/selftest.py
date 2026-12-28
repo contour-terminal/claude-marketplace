@@ -551,6 +551,34 @@ ok("a landed phase: its totals and every task folded under its count, no strip",
    ('<details class="closed"><summary>✓ 16 done' in p1_html, 'class="tasks"' in p1_html,
     len(re.findall(r'<li id="p1-t\d+" class="done lt"', p1_html)), 'class="strip"' in p1_html, "Tasks</dt><dd>16/16" in p1_html))
 p12_html = phase_html(synthetic_html, "P12")
+
+# A task's id gets the letter T only where it is a number: "T12", but "docs" as it is. What a person
+# cleared says so without naming the word the fold uses for it.
+WAITS = [
+    ("phase.add", "P1", {"name": "One"}, "2026-12-01 08:00:00"),
+    ("plan.import", "P1", {"path": "p1.md", "tasks": [["12", "numbered"], ["docs", "named"], ["last", "still open"]]}, "2026-12-01 08:00:00"),
+    ("task.start", "P1.last", {}, "2026-12-01 08:30:00"),
+    ("task.done", "P1.last", {}, "2026-12-01 08:40:00"),
+]
+
+
+def waits_html(ref: str, target: str, end: tuple) -> str:
+    rows = [BASE[0], *WAITS, ("block", ref, {"id": "B1", "on": target, "what": "w"}, "2026-12-01 09:00:00"), end]
+    return phase_html(page.render(bd.fold(log_of(rows)), t("2026-12-01 11:00:00")), "P1")
+
+
+CLEARED = ("unblock", "B1", {}, "2026-12-01 10:00:00")
+ANSWERED = ("answer", "B1", {"text": "yes"}, "2026-12-01 10:00:00")
+for name, ref, target, end, needles in [
+    ("a numbered task, cleared by hand", "P1.12", "ext:x", CLEARED, [">T12 unblocked · 10:00<", ">T12 → "]),
+    ("a named task, cleared by hand", "P1.docs", "ext:x", CLEARED, [">docs unblocked · 10:00<", ">docs → "]),
+    ("a named task, answered by the owner", "P1.docs", "owner:x", ANSWERED, [">docs unblocked by an answer · 10:00<", ">docs → "]),
+    ("the phase itself, cleared by hand", "P1", "ext:x", CLEARED, [">unblocked · 10:00<"]),
+]:
+    shown = waits_html(ref, target, end)
+    for needle in needles:
+        has(f"what waited is named right — {name}", needle, shown)
+    ok(f"... and nobody reads the fold's own words — {name}", (False, False), ("Tdocs" in shown, "by cleared" in shown))
 ok("a running phase: its done tasks are folded under their count, each still listed", (True, True),
    ('<summary>✓ 8 done</summary>' in p12_html, 'id="p12-t1" class="done lt"' in p12_html))
 
