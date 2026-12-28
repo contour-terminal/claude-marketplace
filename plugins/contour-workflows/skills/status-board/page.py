@@ -373,9 +373,10 @@ def sub_line(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
         text = "ready"
         if cleared:
             bl = cleared[0]
-            holder = bl.holder.split(".", 1)[1] if "." in bl.holder else ""
-            what = f"T{holder} unblocked" if holder else "unblocked"
-            text += f' · <a href="#{e(bd.anchor(bl.target))}">{e(what)} by {e(bl.cleared_by or "")} · {e(short(bl.cleared, now))}</a>'
+            what = f"{task_name(bl.holder)} unblocked" if "." in bl.holder else "unblocked"
+            # What the fold calls the two ways a person ends a wait; anything else names a target.
+            by = {"cleared": "", "answered": " by an answer"}.get(bl.cleared_by or "cleared", f" by {bl.cleared_by}")
+            text += f' · <a href="#{e(bd.anchor(bl.target))}">{e(what + by)} · {e(short(bl.cleared, now))}</a>'
         return f'<span class="sub y">{text}</span>'
     if state == "waiting":
         targets = []
@@ -428,6 +429,12 @@ def row(b: bd.Board, phase: bd.Phase, now: datetime.datetime) -> str:
             f'{sub_line(b, phase, now)}<span class="pr">{pr_html}</span></summary>{body(b, phase, now)}</details>')
 
 
+def task_name(ref: str) -> str:
+    """How a line names a task of its own phase: `T12` for P7.12, but `docs` for P7.docs."""
+    task = ref.split(".", 1)[1]
+    return f"T{task}" if task[:1].isdigit() else task
+
+
 def chips(b: bd.Board, phase: bd.Phase) -> str:
     waits = []
     for bl in b.all_blockers:
@@ -437,7 +444,7 @@ def chips(b: bd.Board, phase: bd.Phase) -> str:
         if bl.cleared is None and holder is not None and holder.state in ("done", "dropped"):
             continue  # a done task's blocker no longer says anything
         phrase, href = bd.target_phrase(bl.target)
-        prefix = "" if bl.holder == phase.id else f"T{bl.holder.split('.', 1)[1]} → "
+        prefix = "" if bl.holder == phase.id else f"{task_name(bl.holder)} → "
         if bl.cleared or bl.waived:
             inner = f"{prefix}{phrase} ✓" if bl.cleared else f"{prefix}{phrase} · started ahead"
             chip = f'<span class="chip ok">{e(inner)}</span>'
