@@ -1833,6 +1833,20 @@ try:
                            ("task.start", "P1.1", {}, "2026-12-10 11:00:00"),
                            ("task.start", "P2.1", {}, "2026-12-01 09:00:00"), ("task.done", "P2.1", {}, "2026-12-01 10:00:00")]
     ok("S13: a tree another of its phases runs in is covered", [], real(shared, [str(tree2)]))
+
+    def on_branches(head: str) -> list[str]:
+        """What is said of both phases, each with a branch of its own, while both trees have `head` in HEAD."""
+        for tree in (tree1, tree2):
+            (tree / ".git" / "HEAD").write_text(head)
+            os.utime(tree / ".git" / "HEAD", ((real_now - datetime.timedelta(days=9)).timestamp(),) * 2)
+        rows = real_rows(("phase.set", "P1", {"branch": "feature/one"}, "2026-12-01 08:00:00"),
+                         ("phase.set", "P2", {"branch": "feature/two"}, "2026-12-01 08:00:00"))
+        return [s.ref + " " + s.code for s in bd.reality_signals(board_of(rows, real_now), real_now, [str(tree2)])]
+
+    ok("S13: the phase's own branch in its tree still counts", ["P2 S13"], on_branches("ref: refs/heads/feature/two\n"))
+    ok("S12: the phase's own branch in its tree still counts", ["P1 S12"], on_branches("ref: refs/heads/feature/one\n"))
+    ok("S12, S13: a tree handed on to another branch says nothing", [], on_branches("ref: refs/heads/other\n"))
+    ok("S12, S13: a detached HEAD (a rebase) stays the phase's", ["P1 S12", "P2 S13"], on_branches("0123abcd\n"))
     rboard = tmp / "real" / "board"
     rboard.mkdir()
     via = bd.signals(rboard, board_of(real_rows(), real_now), real_now, with_git=False, processes=lambda: [str(tree2)])

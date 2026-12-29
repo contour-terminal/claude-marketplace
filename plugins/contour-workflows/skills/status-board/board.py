@@ -2814,6 +2814,23 @@ def git_dir_of(worktree: Path) -> Path | None:
     return path if path.is_absolute() else (worktree / path).resolve()
 
 
+def checked_out(git_dir: Path) -> str | None:
+    """The branch a worktree has checked out; None on a detached HEAD (a rebase, say) or an unreadable one."""
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    prefix = "ref: refs/heads/"
+    return head[len(prefix):] if head.startswith(prefix) else None
+
+
+def handed_on(phase: Phase, git_dir: Path | None) -> bool:
+    """Whether the phase's worktree now has another branch checked out: what happens there is not its work.
+    Without a branch on record, or with none checked out, the tree stays the phase's."""
+    branch = checked_out(git_dir) if git_dir and phase.branch else None
+    return branch is not None and branch != phase.branch
+
+
 @dataclasses.dataclass
 class TreeActivity:
     processes: int                       # working processes whose cwd is in the tree
@@ -2823,7 +2840,8 @@ class TreeActivity:
 
 def reality_signals(b: Board, now: datetime.datetime, cwds: list[str] | None) -> list[Signal]:
     """S12: a phase shown running whose worktree is idle. S13: work in a worktree whose phase shows nothing
-    running. Both read only files (no git process), so a hook can afford them; off Linux, nothing."""
+    running. Neither speaks of a tree that was handed on to another branch. Both read only files (no git
+    process), so a hook can afford them; off Linux, nothing."""
     if cwds is None:
         return []
     trees: dict[Path, list[Phase]] = {}
@@ -2849,6 +2867,8 @@ def reality_signals(b: Board, now: datetime.datetime, cwds: list[str] | None) ->
         moved = mtime(git_dir / "logs" / "HEAD") if git_dir else None
         sharing = any(p.state == "running" for p in phases)  # one tree, several phases: one running covers all
         for phase in phases:
+            if handed_on(phase, git_dir):
+                continue
             ledgers = [mtime(Path(ledger).expanduser()) for ledger in phase.ledgers]
             note = newest_note(phase)
             known = [t for t in stamps + ledgers + [note.at if note else None] if t is not None]
