@@ -168,6 +168,9 @@ reflog, ledgers, or a note) for the idle limit; the hooks never raise those.
 | S12 | warn | no | running, but its worktree is idle past `--idle-limit` | `park` it, or `note` why |
 | S13 | stale | yes, once per phase an hour | processes in its worktree, or its branch moved in the last hour, but it is ready or parked | `start` the task (or a `step`), or `unpark` |
 
+A worktree that has another branch checked out than its phase's `--branch` was handed on: S12 and S13 say
+nothing of it (a detached HEAD, as in a rebase, still counts as the phase's).
+
 S12 and S13 read the phase's `worktree`: on Linux, `/proc` for this user's processes whose cwd is
 inside it (bar the asking session's own ancestors and idle shells), and the mtimes of its git dir's
 `HEAD`, `index` and `logs/HEAD` — no git process, so a hook affords them (a few ms). Elsewhere they
