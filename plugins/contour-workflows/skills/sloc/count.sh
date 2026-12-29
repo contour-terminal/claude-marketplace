@@ -9,7 +9,7 @@
 # Usage:
 #   count.sh [PATH ...]        # optional path prefixes to scope the count
 #
-# Everything that classifies a file lives in one of the three data tables
+# Everything that classifies a file lives in one of the four data tables
 # below. Extending behaviour = adding a row, never editing logic.
 
 set -euo pipefail
@@ -33,13 +33,19 @@ CODE_EXTS="
 
 # ── Data table 2: how to recognise test code (awk regexes over the path) ─────
 # Applied in count_awk() below; kept adjacent for discoverability.
-#   * any component named test(s)/spec(s)/__tests__/testing
+#   * any component named test(s)/spec(s)/__tests__/testing, in any case
 #   * basename ending _test / _spec / Test / Spec before the extension
 #   * basename starting test_/spec_  or  *.test.* / *.spec.*
 
 # ── Data table 3: directories to prune in the non-git fallback ───────────────
 PRUNE_DIRS=".git node_modules build out _build cmake-build-debug cmake-build-release
-           dist vendor third_party 3rdparty external .venv venv target .cache"
+           dist external .venv venv target .cache"
+
+# ── Data table 4: directories of other people's code ─────────────────────────
+# Tracked or not, what lies below one is reported apart and not counted. Spelled
+# in lower case without - and _, so one row covers third_party, ThirdParty and
+# third-party. A path argument that points into one counts it after all.
+VENDOR_DIRS="vendor vendored thirdparty 3rdparty"
 
 # ── Optional scope prefixes (from CLI args) ──────────────────────────────────
 SCOPES=("$@")
@@ -99,20 +105,27 @@ count_awk() {
     scope_joined+="${s}"$'\t'
   done
 
-  awk -v scopes="$scope_joined" '
+  awk -v scopes="$scope_joined" -v vendors="$VENDOR_DIRS" '
     function basename(p,   b){ b=p; sub(/.*\//,"",b); return b }
     function extof(p,   b){ b=basename(p); if (b !~ /\./) return "(none)";
                             sub(/.*\./,"",b); return tolower(b) }
-    function in_scope(p,   i){
-      if (nscope==0) return 1
+    # The part of the path below the scope it is in, or "" when it is in none.
+    function below_scope(p,   i){
+      if (nscope==0) return p
       for (i=1;i<=nscope;i++){
-        if (index(p, scopearr[i]"/")==1 || p==scopearr[i]) return 1
+        if (p==scopearr[i]) return basename(p)
+        if (index(p, scopearr[i]"/")==1) return substr(p, length(scopearr[i])+2)
       }
+      return ""
+    }
+    function is_vendored(p,   a,n,i,d){
+      n=split(p,a,"/")
+      for (i=1;i<n;i++){ d=tolower(a[i]); gsub(/[-_]/,"",d); if (d in vendor) return 1 }
       return 0
     }
     function is_test(p,   b){
       b=basename(p)
-      if (p ~ /(^|\/)(tests?|specs?|__tests__|testing)\//) return 1
+      if (tolower(p) ~ /(^|\/)(tests?|specs?|__tests__|testing)\//) return 1
       if (b ~ /(_test|_tests|_spec|_specs)\.[^.]+$/)      return 1
       if (b ~ /(Test|Tests|Spec|Specs)\.[^.]+$/)          return 1
       if (b ~ /^(test|spec)[_-]/)                          return 1
@@ -122,27 +135,55 @@ count_awk() {
     function module_of(p,   a,n){
       n=split(p,a,"/")
       if (n==1) return "(root)"
-      if (a[1] ~ /^(src|lib|libs|source|sources)$/){ return (n>=3)?a[2]:a[1] }
+      if (tolower(a[1]) ~ /^(src|lib|libs|source|sources)$/){ return (n>=3)?a[2]:a[1] }
       return a[1]
+    }
+    # For tests/<module>/…: the module that may own it. "" for any other path.
+    function tested_name(p,   a,n){
+      n=split(p,a,"/")
+      if (n>=3 && tolower(a[1]) ~ /^(tests?|specs?|__tests__|testing)$/) return tolower(a[2])
+      return ""
     }
     BEGIN{ nscope=split(scopes, scopearr, "\t");
            # split leaves a trailing empty field from the last tab
-           while (nscope>0 && scopearr[nscope]=="") nscope-- }
+           while (nscope>0 && scopearr[nscope]=="") nscope--
+           nvendor=split(vendors, vendorarr, " ")
+           for (i=1;i<=nvendor;i++) vendor[vendorarr[i]]=1 }
     {
       n=$1
       $1=""; sub(/^[ \t]+/,""); p=$0
       if (p=="total") next
       if (n !~ /^[0-9]+$/) next
-      if (!in_scope(p)) next
 
-      m=module_of(p); e=extof(p); t=is_test(p)
-      modseen[m]=1; files[m]++; nf++
-      if (t){ tcode[m]+=n; ttot+=n; langT[e]+=n }
-      else  { code[m]+=n;  ptot+=n; langP[e]+=n }
+      m=module_of(p); tested=tested_name(p)
+      # Also out of scope, so that a scope of tests/foo still finds its module.
+      if (tested=="" && !is_vendored(p) && !(tolower(m) in owner)) owner[tolower(m)]=m
+
+      below=below_scope(p)
+      if (below=="") next
+      if (is_vendored(below)){ vlines+=n; vfiles++; next }
+
+      e=extof(p); t=is_test(p); nf++
+      if (tested!=""){
+        # Whose it is, is known only once every path was seen.
+        pend[m,tested]+=n; pfiles[m,tested]++
+      }
+      else { modseen[m]=1; files[m]++; if (t) tcode[m]+=n; else code[m]+=n }
+      if (t){ ttot+=n; langT[e]+=n }
+      else  { ptot+=n; langP[e]+=n }
       langseen[e]=1; langAll[e]+=n
     }
     END{
-      if (nf==0){ print "No source files matched."; exit 0 }
+      if (nf==0) print "No source files matched."
+      vendored=sprintf("Vendored, not counted: %d lines in %d files", vlines, vfiles)
+      if (nf==0){ if (vfiles>0) print vendored; exit 0 }
+
+      # ---- give tests/<module>/ to its module; the rest stays with tests ----
+      for (k in pend){
+        split(k, part, SUBSEP)
+        m=(part[2] in owner) ? owner[part[2]] : part[1]
+        modseen[m]=1; tcode[m]+=pend[k]; files[m]+=pfiles[k]
+      }
 
       # ---- module table, sorted by total desc (portable selection sort) ----
       nm=0
@@ -169,6 +210,7 @@ count_awk() {
       gtot=ptot+ttot
       gpct=(gtot>0)? (100.0*ttot/gtot):0
       printf "%-*s  %10d  %10d  %10d  %6d  %4.1f%%\n", w,"TOTAL",ptot+0,ttot+0,gtot,nf+0,gpct
+      if (vfiles>0) print vendored
 
       # ---- language table, sorted by total lines desc ----
       nl=0
@@ -207,4 +249,5 @@ if [[ "${#SCOPES[@]}" -gt 0 ]]; then echo "Scope: ${SCOPES[*]}"; fi
 echo
 
 # ── Pipe: file list → per-file line counts → aggregation ─────────────────────
-list_files | xargs -0 -r wc -l 2>/dev/null | count_awk
+# LC_ALL=C: other languages do not call the sum "total", and it would count as a file.
+list_files | LC_ALL=C xargs -0 -r wc -l 2>/dev/null | count_awk

@@ -30,15 +30,18 @@ output as-is; do not reformat or recompute the numbers by hand.
 
 - **Only tracked source.** Inside a git repo it counts `git ls-files` output,
   so `.gitignore`d build artifacts, vendored deps, and generated files are
-  excluded — this is "code we wrote", not "bytes on disk". Outside git it falls
-  back to `find` with a prune list (`build/`, `node_modules/`, `vendor/`, …).
+  excluded — this is "code we wrote", not "bytes on disk". Vendored code that is
+  tracked (`vendor/`, `third_party/`, `ThirdParty/`, …) is not counted either;
+  one line below the module table says how much there is. To count it, pass its
+  path as an argument. Outside git it falls
+  back to `find` with a prune list (`build/`, `node_modules/`, …).
 - **Physical lines** (`wc -l`), including blanks and comments. This is the
   common "SLOC" figure. It is not a comment/blank/code split — see the
   enhancement note below if the user wants that.
 - **Binaries never counted.** A source-extension allowlist keeps images,
   audio, and video out of the tally.
 
-## Classification is data-driven (three tables in `count.sh`)
+## Classification is data-driven (four tables in `count.sh`)
 
 Everything that decides a file's fate lives in a table near the top of the
 script — extend behaviour by adding a row, never by editing logic:
@@ -47,16 +50,19 @@ script — extend behaviour by adding a row, never by editing logic:
    JS/TS, shaders, QML, shell, …). Drives both the file filter and the
    language table.
 2. **Test patterns** (awk regexes in `count_awk`) — a file is *test code* when a
-   path component is `test(s)`/`spec(s)`/`__tests__`/`testing`, or its basename
+   path component is `test(s)`/`spec(s)`/`__tests__`/`testing` in any case, or its basename
    ends `_test`/`_spec`/`Test`/`Spec`, starts `test_`/`spec_`, or matches
    `*.test.*`/`*.spec.*`. This deliberately captures both unit tests and
    integration/manual test scripts.
 3. **`PRUNE_DIRS`** — directories skipped in the non-git fallback.
+4. **`VENDOR_DIRS`** — directories of other people's code, reported apart. One
+   row covers every spelling: `thirdparty` is also `third_party` and `ThirdParty`.
 
 **Module attribution:** a path under a source container (`src/`, `lib/`,
-`source/`) is attributed to its second component (`src/vtbackend/…` →
+`source/`, in any case) is attributed to its second component (`src/vtbackend/…` →
 `vtbackend`); any other top-level directory is its own module; repo-root files
-land in `(root)`. Test files stay attributed to their owning module, so a
+land in `(root)`. `tests/<module>/…` belongs to `<module>` when there is one of that
+name, and to `tests` otherwise. Test files stay attributed to their owning module, so a
 module's Test% reflects its own test weight.
 
 If the current project uses a convention the tables miss (e.g. a `.zig` file, or
